@@ -4,6 +4,8 @@
   "description": "Animated library portal: OPAC, circulation desk and admin console with passkeys.",
   "main": "server/index.js",
   "scripts": {
+    "build": "vite build",
+    "prestart": "npm run build",
     "start": "node --disable-warning=ExperimentalWarning server/index.js",
     "seed": "node --disable-warning=ExperimentalWarning server/seed.js"
   },
@@ -22,10 +24,15 @@
     "express-rate-limit": "^7.5.1",
     "helmet": "^7.2.0",
     "mongodb": "^7.9.0",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "private": true,
   "engines": {
     "node": ">=22.5"
+  },
+  "devDependencies": {
+    "vite": "^8.4.1"
   }
 }

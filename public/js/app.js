@@ -165,6 +165,12 @@ function toast(msg, kind = '') {
 }
 const setBusy = (btn, on, label) => { if (!btn) return; btn.disabled = on; if (label) { if (on) { btn.dataset.l = btn.textContent; btn.textContent = label; } else if (btn.dataset.l) btn.textContent = btn.dataset.l; } };
 const view = (r) => { $('#view').innerHTML = r.s; };
+if (window.ReactPortal) {
+  window.ReactPortal.api = api;
+  window.ReactPortal.toast = toast;
+  window.ReactPortal.getOfflineCatalogue = getOfflineCatalogue;
+  window.ReactPortal.syncOfflineCatalogue = syncOfflineCatalogue;
+}
 
 /* ============ icons ============ */
 const ICON = {
@@ -202,6 +208,7 @@ const route = () => { const [name, ...rest] = (location.hash.slice(1) || '').spl
 function render() {
   if (!S.me) return renderPublic();
   if (S.me.mustChangePassword) return renderForcedPassword();
+  if (window.ReactPortal) window.ReactPortal.unmount();
   const r = route();
   const allowed = NAV[S.me.role].map((n) => n[0]);
   const name = allowed.includes(r.name) || (r.name === 'patron' && S.me.role !== 'student') ? r.name : home();
@@ -232,44 +239,23 @@ function render() {
 /* ============ sign in ============ */
 let authRole = new URLSearchParams(location.search).get('role') || 'student';
 if (!['student', 'librarian', 'admin'].includes(authRole)) authRole = 'student';
-const ROLE_COPY = {
-  student: ['Welcome back, reader.', 'Use your username and password, or the passkey on your phone or laptop.', 'Student ID or username'],
-  librarian: ['Open the desk.', 'Sign in to check books in and out and look after every student.', 'Staff username'],
-  admin: ['Control room.', 'Settings, uploads, accounts and the activity log live here.', 'Admin username'],
-};
 function renderPublic() {
+  if (window.ReactPortal) window.ReactPortal.unmount();
   if (route().name === 'search') {
     document.title = (S.cfg.libraryName || 'Library') + ' · Catalogue';
     $('#root').innerHTML = h`<div class="main" style="margin:auto"><div class="row between" style="margin-bottom:1rem"><a class="brand" href="/" style="display:inline-flex;gap:.5rem;align-items:center;font-family:var(--display);font-weight:750;text-decoration:none;color:var(--red)">${raw(LOGO).s && raw(LOGO)}<span style="color:var(--ink)">${S.cfg.libraryName}</span></a><a class="btn small" href="/app">Sign in</a></div><div id="view" class="view"></div></div>`.s;
     $('.brand svg').style.width = '30px';
     return VIEWS.search();
   }
-  const [title, sub, ph] = ROLE_COPY[authRole];
   document.title = 'Sign in · ' + (S.cfg.libraryName || 'Library');
   const canPasskey = window.SimpleWebAuthnBrowser && SimpleWebAuthnBrowser.browserSupportsWebAuthn();
-  $('#root').innerHTML = h`
-  <div class="auth">
-    <section class="auth-art" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span>
-      <a class="brand" href="/">${raw(LOGO)}${S.cfg.libraryName}</a>
-      <div><h2>Every book has a reader waiting.</h2><p>Search, borrow, renew and keep track of what is due. Your fingerprint or face can be your key.</p></div>
-      <small style="opacity:.8">Protected sign-in with passkeys</small>
-    </section>
-    <section class="auth-form-wrap">
-      <form class="auth-card" id="login" autocomplete="on" novalidate>
-        <a href="/" class="muted small" style="text-decoration:none">← Back to the front page</a>
-        <h1>${title}</h1><p class="muted">${sub}</p>
-        <div class="role-tabs" role="group" aria-label="Account type">
-          ${['student', 'librarian', 'admin'].map((r) => h`<button type="button" data-act="role" data-role="${r}" aria-pressed="${r === authRole}">${r[0].toUpperCase() + r.slice(1)}</button>`)}
-        </div>
-        <div id="auth-err" class="error hidden" role="alert"></div>
-        <label class="field">${ph}<input type="text" name="username" id="u" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" required></label>
-        <label class="field">Password<input type="password" name="password" id="p" autocomplete="current-password" required></label>
-        <button class="btn" type="submit" id="go">Sign in</button>
-        ${canPasskey ? h`<div class="divider">or</div><button class="btn ghost" type="button" data-act="passkey-login">${raw('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 11a5 5 0 0 1 10 0v3M12 11v5M9 14v2.500M15 14v4M5 14c0 3 1 5 2 6M19 14c0 3-.5 4.500-1.500 6"/></svg>')} Sign in with passkey</button><p class="hint">Fingerprint, face unlock or device PIN. Add a passkey after your first sign in.</p>` : h`<p class="hint">This browser cannot use passkeys. Your password works everywhere.</p>`}
-        <a class="muted small" href="#search" style="text-align:center">Search the catalogue without signing in</a>
-      </form>
-    </section>
-  </div>`.s;
+  window.ReactPortal.signIn({
+    libraryName: S.cfg.libraryName || 'Library',
+    initialRole: authRole,
+    passkeysAvailable: !!canPasskey,
+    onLogin: passwordLoginFromReact,
+    onPasskey: passkeyLogin,
+  });
 }
 function authError(msg) { const e = $('#auth-err'); if (!e) return toast(msg, 'err'); e.textContent = msg; e.classList.toggle('hidden', !msg); }
 async function afterLogin(j) {
@@ -284,19 +270,28 @@ async function passwordLogin(form) {
   try { await afterLogin(await api('/auth/login', { method: 'POST', body: { username: form.username.value, password: form.password.value } })); }
   catch (e) { authError(e.message); setBusy(btn, false); }
 }
+async function passwordLoginFromReact(credentials) {
+  try {
+    await afterLogin(await api('/auth/login', { method: 'POST', body: credentials }));
+    return null;
+  } catch (e) {
+    return e.message;
+  }
+}
 async function passkeyLogin() {
-  authError('');
   try {
     const username = ($('#u') || {}).value || '';
     const { options, challengeId } = await api('/auth/passkey/login/options', { method: 'POST', body: { username } });
     const response = await SimpleWebAuthnBrowser.startAuthentication({ optionsJSON: options });
     await afterLogin(await api('/auth/passkey/login/verify', { method: 'POST', body: { challengeId, response } }));
+    return null;
   } catch (e) {
-    authError(e.name === 'NotAllowedError' ? 'Passkey sign-in was cancelled or timed out.' : e.message);
+    return e.name === 'NotAllowedError' ? 'Passkey sign-in was cancelled or timed out.' : e.message;
   }
 }
 
 function renderForcedPassword() {
+  if (window.ReactPortal) window.ReactPortal.unmount();
   $('#root').innerHTML = h`<div class="auth-form-wrap" style="min-height:100vh"><form class="auth-card" id="force"><h1>Choose your own password</h1><p class="muted">Your account was created with a temporary password. Set a new one to continue.</p><div id="auth-err" class="error hidden" role="alert"></div>
     <label class="field">Temporary password<input type="password" name="current" autocomplete="current-password" required></label>
     <label class="field">New password<input type="password" name="next" autocomplete="new-password" minlength="10" required><span class="hint">At least 10 characters with a letter and a number.</span></label>
@@ -513,14 +508,14 @@ const deskLog = (text) => { S.tmp.deskLog = [{ text, at: new Date().toLocaleTime
 /* ---------- staff: patrons ---------- */
 VIEWS.patrons = async () => {
   view(h`<div class="page-head"><div><h1>Students</h1><p>Open a profile to see loans, fines and history.</p></div><button class="btn" data-act="new-patron">${ico('plus')} Add student</button></div>
-  <form class="searchbar" id="patronsearch" role="search"><input type="search" id="pq" placeholder="Name, card number, class or department" aria-label="Search students" value="${S.tmp.pq || ''}" autocomplete="off"><button class="btn" type="submit">${ico('search')} Find</button></form><div id="plist" class="card" style="margin-top:1.2rem"></div>`);
+  <form class="searchbar" id="patronsearch" role="search"><input type="search" id="pq" placeholder="Name, username or batch" aria-label="Search students" value="${S.tmp.pq || ''}" autocomplete="off"><button class="btn" type="submit">${ico('search')} Find</button></form><div id="plist" class="card" style="margin-top:1.2rem"></div>`);
   loadPatrons();
 };
 async function loadPatrons() {
   const box = $('#plist'); if (!box) return;
   try {
     const { patrons } = await api('/staff/patrons?q=' + encodeURIComponent(S.tmp.pq || ''));
-    box.innerHTML = (patrons.length ? h`<div class="table-wrap"><table><thead><tr><th>Student</th><th>Card</th><th>Course</th><th class="r">Out</th><th class="r">Overdue</th><th class="r">Owes</th></tr></thead><tbody>${patrons.map((p) => h`<tr style="cursor:pointer" data-act="open-patron" data-id="${p.id}"><td><div class="row" style="flex-wrap:nowrap"><span class="avatar" style="width:38px;height:38px;font-size:1rem">${p.name[0]}</span><div class="cell-title"><b><a href="#patron/${p.id}">${p.name}</a></b><span>${p.username}${p.active ? '' : ' · deactivated'}</span></div></div></td><td class="num">${p.cardNumber}</td><td>${[p.department, p.className].filter(Boolean).join(' · ') || '—'}</td><td class="r num">${p.loans}</td><td class="r">${p.overdue ? h`<span class="pill bad">${p.overdue}</span>` : '—'}</td><td class="r num">${p.owed ? h`<b style="color:var(--bad)">${money(p.owed)}</b>` : '—'}</td></tr>`)}</tbody></table></div>` : emptyState('No students found.')).s;
+    box.innerHTML = (patrons.length ? h`<div class="table-wrap"><table><thead><tr><th>Student</th><th>Card</th><th>Batch / course</th><th class="r">Out</th><th class="r">Overdue</th><th class="r">Owes</th></tr></thead><tbody>${patrons.map((p) => h`<tr style="cursor:pointer" data-act="open-patron" data-id="${p.id}"><td><div class="row" style="flex-wrap:nowrap"><span class="avatar" style="width:38px;height:38px;font-size:1rem">${p.name[0]}</span><div class="cell-title"><b><a href="#patron/${p.id}">${p.name}</a></b><span>${p.username}${p.active ? '' : ' · deactivated'}</span></div></div></td><td class="num">${p.cardNumber}</td><td>${[p.department, p.className].filter(Boolean).join(' · ') || '—'}</td><td class="r num">${p.loans}</td><td class="r">${p.overdue ? h`<span class="pill bad">${p.overdue}</span>` : '—'}</td><td class="r num">${p.owed ? h`<b style="color:var(--bad)">${money(p.owed)}</b>` : '—'}</td></tr>`)}</tbody></table></div>` : emptyState('No students found.')).s;
   } catch (e) { box.innerHTML = h`<div class="error">${e.message}</div>`.s; }
 }
 VIEWS.patron = async (id) => {
@@ -528,7 +523,7 @@ VIEWS.patron = async (id) => {
   try {
     const d = await api('/staff/patrons/' + encodeURIComponent(id)); const p = d.patron;
     view(h`<p><a href="#patrons">← All students</a></p>
-    <div class="page-head" style="margin-top:.6rem"><div class="row" style="flex-wrap:nowrap"><span class="avatar">${p.name[0]}</span><div><h1 style="font-size:2rem">${p.name}</h1><p>${p.cardNumber} · ${[p.department, p.className].filter(Boolean).join(' · ') || 'No course set'}${p.active ? '' : ' · deactivated'}</p></div></div>
+    <div class="page-head" style="margin-top:.6rem"><div class="row" style="flex-wrap:nowrap"><span class="avatar">${p.name[0]}</span><div><h1 style="font-size:2rem">${p.name}</h1><p>${p.cardNumber} · ${[p.department, p.className].filter(Boolean).join(' · ') || 'No batch or course set'}${p.active ? '' : ' · deactivated'}</p></div></div>
       <div class="row"><a class="btn" href="#desk" data-act="desk-for" data-card="${p.cardNumber}">Check out a book</a></div></div>
     <div class="grid cols-3"><div class="stat"><b>${d.loans.length}</b><span>Borrowed now</span></div><div class="stat ${d.loans.some((l) => l.overdue) ? 'alert' : 'good'}"><b>${d.loans.filter((l) => l.overdue).length}</b><span>Overdue</span></div><div class="stat ${d.owed ? 'alert' : ''}"><b>${money(d.owed)}</b><span>Unpaid${d.accruing ? ` · ${money(d.accruing)} building up` : ''}</span></div></div>
     <div class="card" style="margin-top:1rem"><h2>Borrowed now</h2>${d.loans.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Barcode</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${d.loans.map((l) => h`<tr><td class="cell-title"><b>${l.title}</b><span>${l.author}</span></td><td class="num">${l.barcode}</td><td>${fmtDate(l.dueAt)}</td><td>${dueBadge(l)}${l.accruedFine ? h` <span class="small muted">${money(l.accruedFine)} so far</span>` : ''}</td><td class="r">${l.canRenew ? h`<button class="btn small soft" data-act="staff-renew" data-id="${l.id}">Renew</button>` : ''}</td></tr>`)}</tbody></table></div>` : emptyState('Nothing borrowed.')}</div>
@@ -602,7 +597,7 @@ VIEWS.settings = async () => {
     </form>
     <div class="card"><h2>Upload data</h2><p class="muted" style="margin-bottom:1rem">Import many records at once from a CSV file. Existing titles are matched by ISBN or title and author, then extra copies are added.</p>
       <div class="grid cols-2">
-        <div class="dropzone" data-drop="catalog"><b>Books and copies</b><p class="hint" style="margin:.4rem 0 1rem">Columns: title, author, search_aliases (alternate scripts / transliterations separated by |), isbn, publisher, year, language, subjects, call_number, copies, location, shelf_number, description</p><input type="file" id="f-catalog" accept=".csv,text/csv" class="sr-only"><label for="f-catalog" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog">Download template</button></div>
+        <div class="dropzone" data-drop="catalog"><b>Books and copies</b><p class="hint" style="margin:.4rem 0 1rem">Add a single title with the form, or import many records from CSV. Columns: title, author, search_aliases (alternate scripts / transliterations separated by |), isbn, publisher, year, language, subjects, call_number, copies, location, shelf_number, description</p><button type="button" class="btn soft small" data-act="new-title">${ico('plus')} Add a book manually</button> <input type="file" id="f-catalog" accept=".csv,text/csv" class="sr-only"><label for="f-catalog" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog">Download template</button></div>
         <div class="dropzone" data-drop="patrons"><b>Students</b><p class="hint" style="margin:.4rem 0 1rem">Columns: name, card_number, username, email, department, class</p><input type="file" id="f-patrons" accept=".csv,text/csv" class="sr-only"><label for="f-patrons" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="patrons">Download template</button></div>
       </div><div id="importresult" style="margin-top:1rem"></div></div>
     <div class="card"><h2>Export and backup</h2><div class="row"><a class="btn soft" href="/api/admin/export/catalog.csv" download>Catalogue (CSV)</a><a class="btn soft" href="/api/admin/export/backup.json" download>Full backup (JSON)</a></div><p class="hint" style="margin-top:.7rem">Backups leave out passwords and passkeys.</p></div>
@@ -751,10 +746,9 @@ async function addPasskey() {
 /* ============ forms: modals ============ */
 function patronForm() {
   openModal(h`<h2>Add a student</h2><form class="stack" id="newpatron" style="margin-top:1rem"><div class="form-grid">
-    <label class="field">Full name<input type="text" name="name" required maxlength="80"></label>
-    <label class="field">Card number<input type="text" name="cardNumber" placeholder="Leave blank to generate" maxlength="20"></label>
-    <label class="field">Department<input type="text" name="department" maxlength="60"></label><label class="field">Class<input type="text" name="className" maxlength="40"></label>
-    <label class="field">Email<input type="email" name="email" maxlength="120"></label><label class="field">Username<input type="text" name="username" placeholder="Defaults to card number" maxlength="40"></label></div>
+    <label class="field">Full name<input type="text" name="name" required minlength="2" maxlength="80"></label>
+    <label class="field">Username<input type="text" name="username" required maxlength="40" autocapitalize="none" spellcheck="false"></label>
+    <label class="field">Batch<input type="text" name="batch" required maxlength="40"></label></div>
     <div id="m-err" class="error hidden"></div><button class="btn" type="submit">Create student</button></form>`);
 }
 function staffForm() {
@@ -886,7 +880,7 @@ document.addEventListener('submit', async (e) => {
     if (id === 'newpatron') { try { const r = await api('/staff/patrons', { method: 'POST', body: formData(f) }); closeModal(); secretModal('Student created', `${r.patron.name} · card ${r.patron.cardNumber} · username ${r.patron.username}. Temporary password:`, r.tempPassword); if (route().name === 'patrons') loadPatrons(); } catch (err) { mErr(err.message); } return; }
     if (id === 'newstaff') { try { const r = await api('/admin/users', { method: 'POST', body: formData(f) }); closeModal(); secretModal('Account created', `${r.user.name} (${r.user.role}), username ${r.user.username}. Temporary password:`, r.tempPassword); if (route().name === 'users') VIEWS.users(); } catch (err) { mErr(err.message); } return; }
     if (id === 'newcopy') { try { const r = await api('/staff/items', { method: 'POST', body: { ...formData(f), biblioId: Number(f.dataset.id) } }); toast('Added copy ' + r.barcode, 'ok'); openBook(f.dataset.id); } catch (err) { mErr(err.message); } return; }
-    if (id === 'newtitle') { try { const r = await api('/staff/biblio', { method: 'POST', body: formData(f) }); closeModal(); toast(`Added. Barcodes: ${r.barcodes.join(', ')}`, 'ok'); runSearch(); } catch (err) { mErr(err.message); } return; }
+    if (id === 'newtitle') { try { const r = await api('/staff/biblio', { method: 'POST', body: formData(f) }); closeModal(); toast(`Added. Barcodes: ${r.barcodes.join(', ')}`, 'ok'); if (window.ReactPortal.refreshCatalogue) window.ReactPortal.refreshCatalogue(); else runSearch(); } catch (err) { mErr(err.message); } return; }
     if (id === 'waive') { try { await api(`/staff/fines/${f.dataset.id}/waive`, { method: 'POST', body: formData(f) }); closeModal(); toast('Fine waived', 'ok'); render(); } catch (err) { mErr(err.message); } return; }
     if (id === 'settingsform') {
       const body = {}; for (const [k, v] of new FormData(f).entries()) body[k] = v;
@@ -900,7 +894,17 @@ document.addEventListener('submit', async (e) => {
 
 // Staff catalogue gets an "Add a book" button without touching the shared search view.
 const baseSearch = VIEWS.search;
-VIEWS.search = () => { baseSearch(); if (S.me && S.me.role !== 'student') { const head = $('.page-head'); if (head) head.insertAdjacentHTML('beforeend', '<button class="btn" data-act="new-title">+ Add a book</button>'); } };
+VIEWS.search = () => {
+  if (window.ReactPortal && window.ReactPortal.catalogue) {
+    return window.ReactPortal.catalogue($('#view'), {
+      staff: !!(S.me && S.me.role !== 'student'),
+      student: !!(S.me && S.me.role === 'student'),
+      libraryName: S.cfg.libraryName || 'Library',
+    });
+  }
+  baseSearch();
+  if (S.me && S.me.role !== 'student') { const head = $('.page-head'); if (head) head.insertAdjacentHTML('beforeend', '<button class="btn" data-act="new-title">+ Add a book</button>'); }
+};
 // Prefill the desk card when arriving from a student profile.
 const baseDesk = VIEWS.desk;
 VIEWS.desk = () => { baseDesk(); if (S.tmp.prefillCard) { $('#card').value = S.tmp.prefillCard; S.tmp.prefillCard = null; const b = $('#checkout [name=barcode]'); if (b) b.focus(); } };

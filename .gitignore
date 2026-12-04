@@ -7,3 +7,4 @@ data
 *.sqlite-wal
 *.db
 .neon
+public/build/

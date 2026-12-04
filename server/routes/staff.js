@@ -75,10 +75,11 @@ r.post('/patrons', wrap(async (req, res) => {
   const username = (str(req.body.username, { max: 40 }) || card).toLowerCase();
   if (!/^[a-z0-9._-]{3,40}$/.test(username)) throw bad('Username may use letters, numbers, dot, dash and underscore (3 to 40)');
   if (await nosql.users.findOneAsync({ $or: [{ username }, { cardNumber: card }] })) throw new HttpError(409, 'That username or card number is already in use');
+  const batch = str(req.body.batch, { max: 40 }) || str(req.body.className, { max: 40 });
   const temp = crypto.randomBytes(6).toString('base64url') + crypto.randomInt(10, 99);
   const doc = await nosql.users.insertAsync({
     role: 'student', name, username, cardNumber: card, email: str(req.body.email, { max: 120 }),
-    className: str(req.body.className, { max: 40 }), department: str(req.body.department, { max: 60 }),
+    className: batch, department: str(req.body.department, { max: 60 }),
     passHash: await A.hashPassword(temp), mustChangePassword: true, active: true, passkeys: [], createdAt: new Date().toISOString(),
   });
   await A.audit(req, 'patron.create', { card });

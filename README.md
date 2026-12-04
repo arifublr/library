@@ -11,9 +11,10 @@ An animated library website with three portals, modelled on the everyday feature
 ## Run it
 
 ```bash
-npm install        # Node 22.5 or newer; nothing is compiled
+npm install         # Node 22.5 or newer
+npm run build       # Build the React portal bundle
 npm run seed        # optional: demo books, students and loans (password: Library@2026)
-npm start           # http://localhost:3000
+npm start            # builds the React portal, then opens http://localhost:3000
 ```
 
 Without the seed, the first start creates an `admin` account and prints a one-time password in the terminal.
