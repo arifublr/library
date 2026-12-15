@@ -17,6 +17,7 @@ const FIELDS = { all: null, title: 'title', author: 'author', subject: 'subjects
 
 const shape = (b, av) => ({
   id: b.id, title: b.title, author: b.author, year: b.year, publisher: b.publisher, language: b.language,
+  classification: b.classification || '',
   subjects: b.subjects ? b.subjects.split('|') : [], searchAliases: b.search_aliases ? b.search_aliases.split('|') : [],
   callNumber: b.call_number, isbn: b.isbn,
   copies: (av[b.id] || {}).copies || 0, available: (av[b.id] || {}).available || 0, nextDue: (av[b.id] || {}).nextDue || null,
@@ -47,8 +48,8 @@ r.get('/search', wrap(async (req, res) => {
     } else if (field === 'callno') {
       where.push(`b.call_number ${op} ?`); args.push(term);
     } else {
-      where.push(`(b.title ${op} ? OR b.author ${op} ? OR b.search_aliases ${op} ? OR b.subjects ${op} ? OR b.isbn ${op} ? OR b.call_number ${op} ? OR b.publisher ${op} ? OR b.description ${op} ?)`);
-      args.push(term, term, term, term, term, term, term, term);
+      where.push(`(b.title ${op} ? OR b.author ${op} ? OR b.search_aliases ${op} ? OR b.subjects ${op} ? OR b.isbn ${op} ? OR b.call_number ${op} ? OR b.classification ${op} ? OR b.publisher ${op} ? OR b.description ${op} ? OR EXISTS (SELECT 1 FROM items i WHERE i.biblio_id=b.id AND (i.book_number ${op} ? OR i.barcode ${op} ?)))`);
+      args.push(term, term, term, term, term, term, term, term, term, term, term);
     }
   }
   if (subject) { where.push(`('|'||b.subjects||'|') LIKE ?`); args.push(`%|${subject.replace(/[%_]/g, '')}|%`); }
@@ -77,12 +78,12 @@ r.get('/offline-catalogue', wrap(async (req, res) => {
     SUM(CASE WHEN i.status='available' THEN 1 ELSE 0 END) available
     FROM biblio b LEFT JOIN items i ON i.biblio_id=b.id
     GROUP BY b.id ORDER BY LOWER(b.title), b.id`).all();
-  const copies = await sql.prepare('SELECT biblio_id, location, shelf_number, status FROM items ORDER BY biblio_id, id').all();
+  const copies = await sql.prepare('SELECT id, biblio_id, book_number, barcode, location, shelf_number, status FROM items ORDER BY biblio_id, id').all();
   const copiesByBook = new Map();
   for (const copy of copies) {
     if (!copiesByBook.has(copy.biblio_id)) copiesByBook.set(copy.biblio_id, []);
     copiesByBook.get(copy.biblio_id).push({
-      location: copy.location, shelfNumber: copy.shelf_number, status: copy.status,
+      id: copy.id, bookNumber: copy.book_number, barcode: copy.barcode, location: copy.location, shelfNumber: copy.shelf_number, status: copy.status,
     });
   }
   res.json({
@@ -107,14 +108,14 @@ r.get('/biblio/:id', wrap(async (req, res) => {
   const b = await sql.prepare(`SELECT * FROM biblio WHERE id=?`).get(id);
   if (!b) throw new HttpError(404, 'Record not found');
   const av = await circ.availabilityMap([id]);
-  const items = await sql.prepare(`SELECT i.id, i.barcode, i.location, i.shelf_number, i.status,
+  const items = await sql.prepare(`SELECT i.id, i.book_number, i.barcode, i.location, i.shelf_number, i.status,
     (SELECT due_at FROM loans WHERE item_id=i.id AND returned_at IS NULL) dueAt FROM items i WHERE biblio_id=? ORDER BY i.id`).all(id);
   const holds = (await circ.pendingHolds(id)).length;
   const out = {
     ...shape(b, av), description: b.description,
     items: items.map((i) => ({
-      id: i.id, location: i.location, shelfNumber: i.shelf_number, status: i.status, dueAt: i.dueAt,
-      barcode: req.user && req.user.role !== 'student' ? i.barcode : undefined,
+      id: i.id, bookNumber: i.book_number, location: i.location, shelfNumber: i.shelf_number, status: i.status, dueAt: i.dueAt,
+      barcode: i.barcode,
     })),
     holds,
   };

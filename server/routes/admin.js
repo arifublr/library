@@ -27,11 +27,43 @@ r.put('/settings', wrap(async (req, res) => {
   if ('currency' in b) patch.currency = str(b.currency, { max: 4, min: 1, name: 'Currency symbol' });
   if ('publicSearch' in b) patch.publicSearch = b.publicSearch === true;
   for (const [k, [min, max]] of Object.entries(NUM)) if (k in b) patch[k] = int(b[k], { min, max, name: k });
+  if ('shelfRanges' in b) {
+    if (!Array.isArray(b.shelfRanges) || b.shelfRanges.length !== 65) throw bad('Shelf ranges must include all 65 shelves');
+    const parsed = b.shelfRanges.map((range, index) => {
+      if (!range || Number(range.shelf) !== index + 1) throw bad(`Shelf range ${index + 1} is invalid`);
+      const readNumber = (value, label) => {
+        const text = String(value == null ? '' : value).trim();
+        if (!text) return '';
+        if (!/^\d{1,9}$/.test(text) || Number(text) < 1 || Number(text) > 999999999) {
+          throw bad(`${label} must be a positive whole number`);
+        }
+        return String(Number(text));
+      };
+      const from = readNumber(range.from, `Shelf ${index + 1} start`);
+      const to = readNumber(range.to, `Shelf ${index + 1} end`);
+      if (!from && to) throw bad(`Shelf ${index + 1} needs a start number`);
+      if (from && to && Number(from) > Number(to)) throw bad(`Shelf ${index + 1} start must not exceed its end`);
+      return { shelf: index + 1, from, to };
+    });
+    const configured = parsed.filter((range) => range.from).map((range) => ({
+      shelf: range.shelf, from: Number(range.from), to: Number(range.to || range.from),
+    }));
+    for (let i = 0; i < configured.length; i++) {
+      for (let j = i + 1; j < configured.length; j++) {
+        if (configured[i].from <= configured[j].to && configured[j].from <= configured[i].to) {
+          throw bad(`Shelf ${configured[i].shelf} overlaps Shelf ${configured[j].shelf}`);
+        }
+      }
+    }
+    patch.shelfRanges = parsed;
+  }
   const before = settings.get();
   const next = await settings.update(patch);
+  const shelfAssignmentsUpdated = 'shelfRanges' in patch
+    ? await settings.applyShelfRanges(next.shelfRanges) : 0;
   const changed = Object.keys(patch).filter((k) => before[k] !== next[k]);
-  await A.audit(req, 'settings.update', { changed });
-  res.json({ settings: next });
+  await A.audit(req, 'settings.update', { changed, shelfAssignmentsUpdated });
+  res.json({ settings: next, shelfAssignmentsUpdated });
 }));
 
 /* ----- uploading data (CSV) ----- */
@@ -43,40 +75,122 @@ r.post('/import/catalog', wrap(async (req, res) => {
   if (!rows.length) throw bad('The file has no rows');
   if (rows.length > 20000) throw bad('Please upload up to 20,000 rows at a time');
   if (!('title' in rows[0])) throw bad('The file needs a "title" column');
-  const out = { titlesCreated: 0, itemsCreated: 0, skipped: 0, errors: [] };
+  const out = { titlesCreated: 0, titlesUpdated: 0, itemsCreated: 0, itemsUpdated: 0, skipped: 0, errors: [] };
   const find = sql.prepare(`SELECT id FROM biblio WHERE (isbn <> '' AND isbn = ?) OR (lower(title)=lower(?) AND lower(author)=lower(?)) LIMIT 1`);
-  const ins = sql.prepare(`INSERT INTO biblio (title,author,isbn,publisher,year,language,subjects,search_aliases,call_number,description) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+  const ins = sql.prepare(`INSERT INTO biblio (title,author,isbn,publisher,year,language,classification,subjects,search_aliases,call_number,description) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const initialCopies = await sql.prepare(`SELECT i.id,i.biblio_id,i.barcode,i.book_number,b.title
+    FROM items i JOIN biblio b ON b.id=i.biblio_id`).all();
+  const matchedCopyIds = new Set();
+
+  // Keep the catalogue details that existing loans displayed before this import changes them.
+  await sql.prepare(`UPDATE loans SET
+    book_barcode=COALESCE(book_barcode,(SELECT i.barcode FROM items i WHERE i.id=loans.item_id)),
+    book_title=COALESCE(book_title,(SELECT b.title FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.id=loans.item_id)),
+    book_author=COALESCE(book_author,(SELECT b.author FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.id=loans.item_id)),
+    book_call_number=COALESCE(book_call_number,(SELECT b.call_number FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.id=loans.item_id))
+    WHERE book_barcode IS NULL OR book_title IS NULL OR book_author IS NULL OR book_call_number IS NULL`).run();
+
   for (const [i, x] of rows.entries()) {
     try {
       const title = clean(x.title, 200);
       if (!title) { out.skipped++; out.errors.push(`Row ${i + 2}: missing title`); continue; }
+      const bookNumber = clean(x.book_number || x.book_no, 40);
       const isbn = clean(x.isbn, 20).replace(/[^0-9Xx-]/g, '');
       const author = clean(x.author, 150);
+      const classification = clean(x.classification, 100);
       const incomingAliases = aliases(clean(x.search_aliases, 1000));
+      const categories = clean(x.categories || x.category || x.subjects, 200);
+      const subjects = aliases(categories).join('|');
+      const yearText = clean(x.year, 10);
+      const year = yearText ? parseInt(yearText, 10) : null;
+      if (yearText && (!/^\d{4}$/.test(yearText) || year < 1000 || year > 2100)) throw new Error('year must be between 1000 and 2100');
       let id = ((await find.get(isbn, title, author)) || {}).id;
+      const incomingBarcode = clean(x.barcode, 40);
+      if (incomingBarcode) {
+        const barcodeItem = await sql.prepare('SELECT biblio_id FROM items WHERE barcode=?').get(incomingBarcode);
+        if (barcodeItem && (!id || Number(barcodeItem.biblio_id) !== Number(id))) {
+          throw new Error(`barcode ${incomingBarcode} belongs to a different title`);
+        }
+      }
       if (!id) {
-        const yr = parseInt(x.year, 10);
-        const insRes = await ins.run(title, author, isbn, clean(x.publisher, 100), yr >= 1000 && yr <= 2100 ? yr : null, clean(x.language, 40) || 'English',
-          clean(x.subjects, 200).split(/[|;]/).map((s) => s.trim()).filter(Boolean).join('|'), incomingAliases.join('|'),
+        const insRes = await ins.run(title, author, isbn, clean(x.publisher, 100), year, clean(x.language, 40) || 'English',
+          classification, subjects, incomingAliases.join('|'),
           clean(x.call_number, 40), clean(x.description, 1500));
         id = insRes.lastInsertRowid;
         out.titlesCreated++;
-      } else if (incomingAliases.length) {
-        const existing = await sql.prepare('SELECT search_aliases FROM biblio WHERE id=?').get(id);
-        const combined = aliases([existing.search_aliases, ...incomingAliases].join('|'));
-        await sql.prepare('UPDATE biblio SET search_aliases=? WHERE id=?').run(combined.join('|'), id);
+      } else {
+        const existing = await sql.prepare('SELECT * FROM biblio WHERE id=?').get(id);
+        const updates = { title, author, isbn, publisher: clean(x.publisher, 100), language: clean(x.language, 40),
+          classification, subjects, search_aliases: incomingAliases.join('|'), call_number: clean(x.call_number, 40),
+          description: clean(x.description, 1500) };
+        if (yearText) updates.year = year;
+        const changed = Object.entries(updates).filter(([key, value]) => value !== '' && value !== existing[key]);
+        if (changed.length) {
+          await sql.prepare(`UPDATE biblio SET ${changed.map(([key]) => `${key}=?`).join(',')} WHERE id=?`)
+            .run(...changed.map(([, value]) => value), id);
+          out.titlesUpdated++;
+        }
       }
+
       const copies = Math.min(Math.max(parseInt(x.copies, 10) || 1, 1), 20);
       for (let c = 0; c < copies; c++) {
-        let bc = c === 0 ? clean(x.barcode, 40) : '';
-        if (bc && (await sql.prepare('SELECT 1 FROM items WHERE barcode=?').get(bc))) { out.errors.push(`Row ${i + 2}: barcode ${bc} already exists, a new one was assigned`); bc = ''; }
-        await staff.addItem(id, clean(x.location, 60) || 'Main Shelves', bc || undefined, clean(x.shelf_number, 40));
-        out.itemsCreated++;
+        const barcode = c === 0 ? incomingBarcode : '';
+        const copyBookNumber = c === 0 ? bookNumber : '';
+        let item = null;
+        if (barcode) {
+          item = await sql.prepare('SELECT * FROM items WHERE barcode=?').get(barcode);
+          if (item && Number(item.biblio_id) !== Number(id)) throw new Error(`barcode ${barcode} belongs to a different title`);
+        }
+        if (!item && copyBookNumber) {
+          const matches = await sql.prepare('SELECT * FROM items WHERE biblio_id=? AND book_number=? ORDER BY id').all(id, copyBookNumber);
+          item = matches.find((copy) => !matchedCopyIds.has(copy.id)) || null;
+          if (!item && matches.length) throw new Error(`book number ${copyBookNumber} is repeated in the CSV`);
+        }
+        if (!item && !barcode && !copyBookNumber) {
+          const existing = await sql.prepare('SELECT * FROM items WHERE biblio_id=? ORDER BY id').all(id);
+          item = existing.find((copy) => !matchedCopyIds.has(copy.id)) || null;
+        }
+
+        const explicitShelf = clean(x.shelf_number, 40);
+        const mappedShelf = settings.shelfForBookNumber(copyBookNumber);
+        if (item) {
+          const incomingLocation = clean(x.location, 60);
+          const shelfNumber = mappedShelf !== null ? String(mappedShelf) : explicitShelf || item.shelf_number;
+          const barcodeOwner = barcode ? await sql.prepare('SELECT id FROM items WHERE barcode=?').get(barcode) : null;
+          if (barcodeOwner && barcodeOwner.id !== item.id) throw new Error(`barcode ${barcode} is already assigned to another copy`);
+          const changes = {
+            barcode: barcode || item.barcode,
+            book_number: copyBookNumber || item.book_number,
+            location: incomingLocation || item.location,
+            shelf_number: shelfNumber,
+          };
+          const changed = Object.entries(changes).filter(([key, value]) => value !== item[key]);
+          if (changed.length) {
+            await sql.prepare(`UPDATE items SET ${changed.map(([key]) => `${key}=?`).join(',')} WHERE id=?`)
+              .run(...changed.map(([, value]) => value), item.id);
+            out.itemsUpdated++;
+          }
+          matchedCopyIds.add(item.id);
+        } else {
+          if (barcode && await sql.prepare('SELECT 1 FROM items WHERE barcode=?').get(barcode)) {
+            throw new Error(`barcode ${barcode} is already assigned to another copy`);
+          }
+          await staff.addItem(id, clean(x.location, 60) || 'Main Shelves', barcode || undefined, explicitShelf, copyBookNumber);
+          out.itemsCreated++;
+        }
       }
     } catch (e) { out.skipped++; out.errors.push(`Row ${i + 2}: ${e.message}`); }
   }
+  const omittedCopies = initialCopies.filter((copy) => !matchedCopyIds.has(copy.id));
+  out.notInCsvCount = omittedCopies.length;
+  out.notInCsv = omittedCopies.slice(0, 30).map((copy) => ({
+    title: copy.title, barcode: copy.barcode, bookNumber: copy.book_number,
+  }));
   out.errors = out.errors.slice(0, 30);
-  await A.audit(req, 'import.catalog', { titles: out.titlesCreated, items: out.itemsCreated });
+  await A.audit(req, 'import.catalog', {
+    titlesCreated: out.titlesCreated, titlesUpdated: out.titlesUpdated,
+    itemsCreated: out.itemsCreated, itemsUpdated: out.itemsUpdated, copiesNotInCsv: out.notInCsvCount,
+  });
   res.json(out);
 }));
 
@@ -130,17 +244,18 @@ r.post('/import/patrons', wrap(async (req, res) => {
   const out = { created: 0, skipped: 0, errors: [], credentials: [] };
   for (const [i, x] of rows.entries()) {
     const name = clean(x.name, 80);
-    const card = clean(x.card_number, 20);
-    if (name.length < 2 || !card) { out.skipped++; out.errors.push(`Row ${i + 2}: name and card_number are required`); continue; }
-    const username = (clean(x.username, 40) || card).toLowerCase();
+    const card = clean(x.admission_number || x.ad_no || x.card_number, 20);
+    const batch = clean(x.batch || x.class, 40);
+    if (name.length < 2 || !card || !batch) { out.skipped++; out.errors.push(`Row ${i + 2}: name, admission_number and batch are required`); continue; }
+    const username = clean(x.username, 40).toLowerCase();
     if (!/^[a-z0-9._-]{3,40}$/.test(username)) { out.skipped++; out.errors.push(`Row ${i + 2}: invalid username`); continue; }
-    if (await nosql.users.findOneAsync({ $or: [{ username }, { cardNumber: card }] })) { out.skipped++; out.errors.push(`Row ${i + 2}: ${card} already exists`); continue; }
+    if (await nosql.users.findOneAsync({ $or: [{ username }, { cardNumber: card }] })) { out.skipped++; out.errors.push(`Row ${i + 2}: admission number ${card} or username already exists`); continue; }
     const temp = crypto.randomBytes(6).toString('base64url') + crypto.randomInt(10, 99);
     await nosql.users.insertAsync({
-      role: 'student', name, username, cardNumber: card, email: clean(x.email, 120), className: clean(x.class, 40), department: clean(x.department, 60),
+      role: 'student', name, username, cardNumber: card, email: clean(x.email, 120), className: batch, department: clean(x.department, 60),
       passHash: await A.hashPassword(temp), mustChangePassword: true, active: true, passkeys: [], createdAt: new Date().toISOString(),
     });
-    out.created++; out.credentials.push({ name, username, card_number: card, temporary_password: temp });
+    out.created++; out.credentials.push({ name, username, admission_number: card, temporary_password: temp });
   }
   out.errors = out.errors.slice(0, 30);
   await A.audit(req, 'import.patrons', { created: out.created });
@@ -149,17 +264,16 @@ r.post('/import/patrons', wrap(async (req, res) => {
 
 r.post('/csv-credentials', wrap(async (req, res) => {
   const rows = Array.isArray(req.body.rows) ? req.body.rows.slice(0, 5000) : [];
-  res.type('text/csv').send(csv.stringify(rows, ['name', 'username', 'card_number', 'temporary_password']));
+  res.type('text/csv').send(csv.stringify(rows, ['name', 'username', 'admission_number', 'temporary_password']));
 }));
 
 /* ----- exports / backups ----- */
 r.get('/export/catalog.csv', wrap(async (req, res) => {
-  const rows = await sql.prepare(`SELECT b.title,b.author,b.isbn,b.publisher,b.year,b.language,b.subjects,b.search_aliases,b.call_number,b.description,
-    (SELECT group_concat(barcode,' ') FROM items WHERE biblio_id=b.id) barcodes,
-    (SELECT group_concat(shelf_number,' ') FROM items WHERE biblio_id=b.id) shelf_numbers,
-    (SELECT COUNT(*) FROM items WHERE biblio_id=b.id) copies FROM biblio b ORDER BY b.id`).all();
+  const rows = await sql.prepare(`SELECT b.title,i.book_number,b.author,b.isbn,b.publisher,b.year,b.language,b.classification,b.subjects,b.subjects categories,b.search_aliases,b.call_number,b.description,
+    i.barcode,i.location,i.shelf_number,CASE WHEN i.id IS NULL THEN 0 ELSE 1 END copies
+    FROM biblio b LEFT JOIN items i ON i.biblio_id=b.id ORDER BY b.id,i.id`).all();
   await A.audit(req, 'export.catalog', { rows: rows.length });
-  res.type('text/csv').attachment('catalogue.csv').send(csv.stringify(rows, ['title', 'author', 'isbn', 'publisher', 'year', 'language', 'subjects', 'search_aliases', 'call_number', 'description', 'barcodes', 'shelf_numbers', 'copies']));
+  res.type('text/csv').attachment('catalogue.csv').send(csv.stringify(rows, ['title', 'author', 'book_number', 'shelf_number', 'language', 'classification', 'call_number', 'barcode', 'categories', 'isbn', 'publisher', 'year', 'subjects', 'search_aliases', 'description', 'location', 'copies']));
 }));
 r.get('/export/backup.json', wrap(async (req, res) => {
   const strip = (u) => { const { passHash, passkeys, ...rest } = u; return { ...rest, passkeyCount: (passkeys || []).length }; };

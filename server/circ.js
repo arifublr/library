@@ -23,7 +23,10 @@ async function unpaidTotal(patronId) {
 
 /* ---------- loan views ---------- */
 const LOAN_SELECT = `
-  SELECT l.*, i.barcode, i.biblio_id, b.title, b.author, b.call_number
+  SELECT l.*, COALESCE(l.book_barcode, i.barcode) barcode, i.biblio_id,
+    COALESCE(l.book_title, b.title) title,
+    COALESCE(l.book_author, b.author) author,
+    COALESCE(l.book_call_number, b.call_number) call_number
   FROM loans l JOIN items i ON i.id = l.item_id JOIN biblio b ON b.id = i.biblio_id`;
 
 function decorateLoan(l, s = settings.get()) {
@@ -85,7 +88,7 @@ async function checkout({ staff, cardNumber, barcode, override = false }) {
   if (!patron) throw new HttpError(404, 'No student found with that card number');
   if (!patron.active) throw new HttpError(409, 'This student account is deactivated');
 
-  const item = await sql.prepare(`SELECT i.*, b.title FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.barcode=?`).get(barcode);
+  const item = await sql.prepare(`SELECT i.*, b.title, b.author, b.call_number FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.barcode=?`).get(barcode);
   if (!item) throw new HttpError(404, 'No item with that barcode');
 
   const warnings = [];
@@ -121,8 +124,10 @@ async function checkout({ staff, cardNumber, barcode, override = false }) {
   const now = new Date();
   const due = endOfDay(addDays(now, s.loanDays));
   await sql.prepare(`UPDATE items SET status='checked_out' WHERE id=?`).run(item.id);
-  const info = await sql.prepare(`INSERT INTO loans (item_id,patron_id,patron_name,out_at,due_at,issued_by) VALUES (?,?,?,?,?,?)`)
-    .run(item.id, patron._id, patron.name, now.toISOString(), due.toISOString(), staff.name);
+  const info = await sql.prepare(`INSERT INTO loans
+    (item_id,patron_id,patron_name,book_barcode,book_title,book_author,book_call_number,out_at,due_at,issued_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(item.id, patron._id, patron.name, item.barcode, item.title, item.author, item.call_number, now.toISOString(), due.toISOString(), staff.name);
 
   if (myHold) await nosql.holds.updateAsync({ _id: myHold._id }, { $set: { status: 'fulfilled', fulfilledAt: now.toISOString() } });
   return { loanId: info.lastInsertRowid, title: item.title, patron: patron.name, dueAt: due.toISOString(), warnings };

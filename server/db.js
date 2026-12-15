@@ -287,6 +287,7 @@ async function initIndexes() {
         publisher TEXT NOT NULL DEFAULT '',
         year INTEGER,
         language TEXT NOT NULL DEFAULT 'English',
+        classification TEXT NOT NULL DEFAULT '',
         subjects TEXT NOT NULL DEFAULT '',
         search_aliases TEXT NOT NULL DEFAULT '',
         call_number TEXT NOT NULL DEFAULT '',
@@ -299,6 +300,7 @@ async function initIndexes() {
         id SERIAL PRIMARY KEY,
         biblio_id INTEGER NOT NULL REFERENCES biblio(id) ON DELETE CASCADE,
         barcode TEXT NOT NULL UNIQUE,
+        book_number TEXT NOT NULL DEFAULT '',
         location TEXT NOT NULL DEFAULT 'Main Shelves',
         shelf_number TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available','checked_out','on_hold','lost','withdrawn','repair')),
@@ -307,12 +309,17 @@ async function initIndexes() {
         added_at TIMESTAMPTZ DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_items_biblio ON items(biblio_id);
+      CREATE INDEX IF NOT EXISTS idx_items_biblio_book_number ON items(biblio_id, book_number);
 
       CREATE TABLE IF NOT EXISTS loans (
         id SERIAL PRIMARY KEY,
         item_id INTEGER NOT NULL REFERENCES items(id),
         patron_id TEXT NOT NULL,
         patron_name TEXT NOT NULL,
+        book_barcode TEXT,
+        book_title TEXT,
+        book_author TEXT,
+        book_call_number TEXT,
         out_at TIMESTAMPTZ NOT NULL,
         due_at TIMESTAMPTZ NOT NULL,
         returned_at TIMESTAMPTZ,
@@ -332,6 +339,7 @@ async function initIndexes() {
         publisher TEXT NOT NULL DEFAULT '',
         year INTEGER,
         language TEXT NOT NULL DEFAULT 'English',
+        classification TEXT NOT NULL DEFAULT '',
         subjects TEXT NOT NULL DEFAULT '',
         search_aliases TEXT NOT NULL DEFAULT '',
         call_number TEXT NOT NULL DEFAULT '',
@@ -344,6 +352,7 @@ async function initIndexes() {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         biblio_id INTEGER NOT NULL REFERENCES biblio(id) ON DELETE CASCADE,
         barcode TEXT NOT NULL UNIQUE,
+        book_number TEXT NOT NULL DEFAULT '',
         location TEXT NOT NULL DEFAULT 'Main Shelves',
         shelf_number TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available','checked_out','on_hold','lost','withdrawn','repair')),
@@ -352,12 +361,17 @@ async function initIndexes() {
         added_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
       CREATE INDEX IF NOT EXISTS idx_items_biblio ON items(biblio_id);
+      CREATE INDEX IF NOT EXISTS idx_items_biblio_book_number ON items(biblio_id, book_number);
 
       CREATE TABLE IF NOT EXISTS loans (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         item_id INTEGER NOT NULL REFERENCES items(id),
         patron_id TEXT NOT NULL,
         patron_name TEXT NOT NULL,
+        book_barcode TEXT,
+        book_title TEXT,
+        book_author TEXT,
+        book_call_number TEXT,
         out_at TEXT NOT NULL,
         due_at TEXT NOT NULL,
         returned_at TEXT,
@@ -376,15 +390,26 @@ async function initIndexes() {
 
   if (isPg) {
     await sql.exec(`
+      ALTER TABLE biblio ADD COLUMN IF NOT EXISTS classification TEXT NOT NULL DEFAULT '';
+      ALTER TABLE items ADD COLUMN IF NOT EXISTS book_number TEXT NOT NULL DEFAULT '';
       ALTER TABLE biblio ADD COLUMN IF NOT EXISTS search_aliases TEXT NOT NULL DEFAULT '';
       ALTER TABLE items ADD COLUMN IF NOT EXISTS shelf_number TEXT NOT NULL DEFAULT '';
       ALTER TABLE items ADD COLUMN IF NOT EXISTS inventory_status TEXT NOT NULL DEFAULT 'unchecked';
       ALTER TABLE items ADD COLUMN IF NOT EXISTS inventory_checked_at TIMESTAMPTZ;
+      ALTER TABLE loans ADD COLUMN IF NOT EXISTS book_title TEXT;
+      ALTER TABLE loans ADD COLUMN IF NOT EXISTS book_author TEXT;
+      ALTER TABLE loans ADD COLUMN IF NOT EXISTS book_call_number TEXT;
+      ALTER TABLE loans ADD COLUMN IF NOT EXISTS book_barcode TEXT;
       CREATE INDEX IF NOT EXISTS idx_items_inventory_status ON items(inventory_status);
+      CREATE INDEX IF NOT EXISTS idx_items_biblio_book_number ON items(biblio_id, book_number);
     `);
   } else {
     const biblioColumns = await sql.prepare('PRAGMA table_info(biblio)').all();
     const itemColumns = await sql.prepare('PRAGMA table_info(items)').all();
+    const loanColumns = await sql.prepare('PRAGMA table_info(loans)').all();
+    if (!biblioColumns.some((column) => column.name === 'classification')) {
+      sql.exec(`ALTER TABLE biblio ADD COLUMN classification TEXT NOT NULL DEFAULT ''`);
+    }
     if (!biblioColumns.some((column) => column.name === 'search_aliases')) {
       sql.exec(`ALTER TABLE biblio ADD COLUMN search_aliases TEXT NOT NULL DEFAULT ''`);
     }
@@ -394,10 +419,26 @@ async function initIndexes() {
     if (!itemColumns.some((column) => column.name === 'shelf_number')) {
       sql.exec(`ALTER TABLE items ADD COLUMN shelf_number TEXT NOT NULL DEFAULT ''`);
     }
+    if (!itemColumns.some((column) => column.name === 'book_number')) {
+      sql.exec(`ALTER TABLE items ADD COLUMN book_number TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!loanColumns.some((column) => column.name === 'book_title')) {
+      sql.exec(`ALTER TABLE loans ADD COLUMN book_title TEXT`);
+    }
+    if (!loanColumns.some((column) => column.name === 'book_barcode')) {
+      sql.exec(`ALTER TABLE loans ADD COLUMN book_barcode TEXT`);
+    }
+    if (!loanColumns.some((column) => column.name === 'book_author')) {
+      sql.exec(`ALTER TABLE loans ADD COLUMN book_author TEXT`);
+    }
+    if (!loanColumns.some((column) => column.name === 'book_call_number')) {
+      sql.exec(`ALTER TABLE loans ADD COLUMN book_call_number TEXT`);
+    }
     if (!itemColumns.some((column) => column.name === 'inventory_checked_at')) {
       sql.exec(`ALTER TABLE items ADD COLUMN inventory_checked_at TEXT`);
     }
     sql.exec('CREATE INDEX IF NOT EXISTS idx_items_inventory_status ON items(inventory_status)');
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_items_biblio_book_number ON items(biblio_id, book_number)');
   }
 }
 

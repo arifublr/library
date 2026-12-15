@@ -31,12 +31,14 @@ async function api(path, { method = 'GET', body, text } = {}) {
   const data = text ? await res.text() : await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && S.me && !path.startsWith('/auth/')) { S.me = null; S.csrf = null; render(); toast('Your session ended. Please sign in again.', 'err'); }
-    throw new Error((data && data.error) || 'Something went wrong');
+    const error = new Error((data && data.error) || 'Something went wrong');
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
 const OFFLINE_DB = 'dialibrary-opac';
-const OFFLINE_SCHEMA = 2;
+const OFFLINE_SCHEMA = 3;
 let offlineDbRequest;
 let offlineSyncPromise;
 let offlineCatalogueMemory;
@@ -135,7 +137,7 @@ function searchOfflineCatalogue(catalogue) {
     subject: (b) => b.subjects || [],
     isbn: (b) => [b.isbn],
     callno: (b) => [b.callNumber],
-    all: (b) => [b.title, b.author, ...(b.searchAliases || []), ...(b.subjects || []), b.isbn, b.callNumber, b.publisher, b.description],
+    all: (b) => [b.title, b.author, b.classification, ...(b.searchAliases || []), ...(b.subjects || []), ...(b.items || []).flatMap((i) => [i.bookNumber, i.barcode]), b.isbn, b.callNumber, b.publisher, b.description],
   };
   const matched = catalogue.books.filter((book) => {
     if (Q.available && !book.available) return false;
@@ -183,6 +185,8 @@ const ICON = {
   install: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M9 10l3 3 3-3M12 6v7"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   cog: '<circle cx="12" cy="12" r="3.200"/><path d="M12 3v2.500M12 18.500V21M3 12h2.500M18.500 12H21M5.600 5.600l1.800 1.800M16.600 16.600l1.800 1.800M5.600 18.400l1.800-1.800M16.600 7.400l1.800-1.800"/>',
   shield: '<path d="M12 3 5 6v5.500c0 4.300 2.800 7.600 7 9.500 4.200-1.900 7-5.200 7-9.500V6z"/><path d="m9 12 2.200 2.200L15.500 10"/>',
   log: '<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7"/>',
@@ -198,8 +202,13 @@ const cover = (title, big) => { let s = 0; for (const c of title) s = (s * 31 + 
 /* ============ navigation ============ */
 const NAV = {
   student: [['search', 'Catalogue', 'search'], ['account', 'My library', 'book'], ['security', 'Security', 'shield'], ['install', 'Install app', 'install']],
-  librarian: [['dashboard', 'Overview', 'home'], ['desk', 'Desk', 'desk'], ['patrons', 'Students', 'users'], ['loans', 'Loans', 'clock'], ['holds', 'Holds', 'list'], ['search', 'Catalogue', 'search'], ['security', 'Security', 'shield'], ['install', 'Install app', 'install']],
-  admin: [['dashboard', 'Overview', 'home'], ['desk', 'Desk', 'desk'], ['patrons', 'Students', 'users'], ['loans', 'Loans', 'clock'], ['holds', 'Holds', 'list'], ['search', 'Catalogue', 'search'], ['settings', 'Settings', 'cog'], ['inventory', 'Stock check', 'list'], ['users', 'Accounts', 'user'], ['audit', 'Activity', 'log'], ['security', 'Security', 'shield'], ['install', 'Install app', 'install']],
+  librarian: [['dashboard', 'Overview', 'home'], ['desk', 'Desk', 'desk'], ['patrons', 'Students', 'users'], ['loans', 'Loans', 'clock'], ['search', 'Catalogue', 'search'], ['security', 'Security', 'shield'], ['install', 'Install app', 'install']],
+  admin: [['dashboard', 'Overview', 'home'], ['desk', 'Desk', 'desk'], ['patrons', 'Students', 'users'], ['loans', 'Loans', 'clock'], ['search', 'Catalogue', 'search'], ['settings', 'Settings', 'cog'], ['inventory', 'Stock check', 'list'], ['users', 'Accounts', 'user'], ['audit', 'Activity', 'log'], ['security', 'Security', 'shield'], ['install', 'Install app', 'install']],
+};
+const MOBILE_PRIMARY = {
+  student: ['search', 'account'],
+  librarian: ['dashboard', 'desk', 'patrons', 'loans', 'search'],
+  admin: ['dashboard', 'desk', 'patrons', 'loans', 'search'],
 };
 const home = () => ({ student: 'search', librarian: 'dashboard', admin: 'dashboard' }[S.me.role]);
 const route = () => { const [name, ...rest] = (location.hash.slice(1) || '').split('/'); return { name, arg: rest.join('/') }; };
@@ -215,7 +224,8 @@ function render() {
   if (name !== r.name) { history.replaceState(null, '', '#' + name); }
   document.title = (S.cfg.libraryName || 'Library') + ' · ' + (NAV[S.me.role].find((n) => n[0] === name) || [0, 'Patron'])[1];
   const items = NAV[S.me.role];
-  const groups = S.me.role === 'admin' ? { 6: 'Administration' } : {};
+  const mobileItems = items.filter(([key]) => MOBILE_PRIMARY[S.me.role].includes(key));
+  const groups = S.me.role === 'admin' ? { 5: 'Administration' } : {};
   $('#root').innerHTML = h`
   <div class="shell">
     <aside class="side">
@@ -228,8 +238,21 @@ function render() {
         <button class="btn soft small" data-act="logout">${ico('out')} Sign out</button>
       </div>
     </aside>
+    <dialog class="mobile-drawer" id="mobile-menu" aria-label="Main menu">
+      <div class="mobile-drawer-head">
+        <a class="brand" href="/">${raw(LOGO)}<span>${S.cfg.libraryName}</span></a>
+        <button class="btn ghost small" type="button" data-act="close-mobile-menu" aria-label="Close menu">×</button>
+      </div>
+      <nav class="nav-list" aria-label="Main menu">
+        ${items.map(([k, label, ic], i) => h`${groups[i] ? h`<div class="nav-sep">${groups[i]}</div>` : ''}<a href="#${k}" data-act="close-mobile-menu" ${k === name || (k === 'patrons' && name === 'patron') ? raw('aria-current="page"') : ''}>${ico(ic)}<span>${label}</span></a>`)}
+      </nav>
+      <div class="mobile-drawer-foot"><b>${S.me.name}</b><span class="role">${S.me.role}</span><button class="btn soft small" data-act="logout">${ico('out')} Sign out</button></div>
+    </dialog>
+    <nav class="mobile-nav" aria-label="Main navigation">
+      ${mobileItems.map(([k, label, ic]) => h`<a href="#${k}" ${k === name || (k === 'patrons' && name === 'patron') ? raw('aria-current="page"') : ''}>${ico(ic)}<span>${label}</span></a>`)}
+    </nav>
     <main class="main">
-      <div class="mobile-top"><a class="brand" href="/">${raw(LOGO)}<span>${S.cfg.libraryName}</span></a><button class="btn soft small" data-act="logout">Sign out</button></div>
+      <div class="mobile-top"><button class="btn ghost mobile-menu-toggle" type="button" data-act="open-mobile-menu" aria-label="Open menu" aria-controls="mobile-menu" aria-expanded="false">${ico('menu')}</button><a class="brand" href="/">${raw(LOGO)}<span>${S.cfg.libraryName}</span></a><button class="btn soft small" data-act="logout">Sign out</button></div>
       <div id="view" class="view"></div>
     </main>
   </div>`.s;
@@ -410,16 +433,15 @@ async function openBook(id) {
     }
     const staff = S.me && S.me.role !== 'student', stu = S.me && S.me.role === 'student';
     openModal(h`
-      <h2>${b.title}</h2><p class="muted">${b.author}</p>
+      <h2>Book details</h2>
       ${offline ? h`<p class="hint">Saved catalogue record. Availability may have changed; reservations need an internet connection.</p>` : ''}
       <div class="detail-top">${cover(b.title, true)}
         <div class="grow stack" style="gap:.8rem">
           <div class="row">${availPill(b)} ${b.holds ? h`<span class="pill">${b.holds} waiting</span>` : ''}</div>
-          <dl class="kv"><dt>Call number</dt><dd>${b.callNumber || '—'}</dd><dt>Published</dt><dd>${[b.publisher, b.year].filter(Boolean).join(', ') || '—'}</dd><dt>Language</dt><dd>${b.language}</dd><dt>ISBN</dt><dd>${b.isbn || '—'}</dd><dt>Subjects</dt><dd>${b.subjects.join(', ') || '—'}</dd><dt>Also searched as</dt><dd>${b.searchAliases.join(', ') || '—'}</dd></dl>
+          <dl class="kv"><dt>Title</dt><dd>${b.title || '—'}</dd><dt>Author</dt><dd>${b.author || '—'}</dd><dt>Language</dt><dd>${b.language || '—'}</dd><dt>Classification</dt><dd>${b.classification || '—'}</dd><dt>Call number</dt><dd>${b.callNumber || '—'}</dd></dl>
         </div></div>
-      ${b.description ? h`<p>${b.description}</p>` : ''}
-      <h3 style="margin-top:1.2rem;font-size:1.05rem">Copies and shelf numbers</h3>
-      <div class="copies">${b.items.map((i) => h`<div class="copy"><span><b>Shelf number: ${i.shelfNumber || 'Not recorded'}</b><span class="muted small"> · ${i.location || 'Library'}</span>${staff && !offline ? h` <span class="muted small">· ${i.barcode}</span><label class="field small" style="max-width:180px;margin-top:.4rem">Edit shelf number<input type="text" data-shelf-item="${i.barcode}" value="${i.shelfNumber || ''}" maxlength="40"></label>` : ''}</span>
+      <h3 style="margin-top:1.2rem;font-size:1.05rem">Copies and identifiers</h3>
+      <div class="copies">${b.items.map((i) => h`<div class="copy"><div class="grow"><dl class="kv"><dt>Book number</dt><dd>${i.bookNumber || 'Not recorded'}</dd><dt>Shelf number</dt><dd>${i.shelfNumber || 'Not recorded'}</dd><dt>Barcode</dt><dd>${i.barcode || 'Not recorded'}</dd></dl>${staff && !offline ? h`<label class="field small" style="max-width:180px;margin-top:.4rem">Edit book number<input type="text" data-book-item="${i.barcode}" value="${i.bookNumber || ''}" maxlength="40"></label><label class="field small" style="max-width:180px;margin-top:.4rem">Edit shelf number<input type="text" data-shelf-item="${i.barcode}" value="${i.shelfNumber || ''}" maxlength="40"></label>` : ''}</div>
         <span class="row" style="gap:.4rem">${i.status === 'available' ? h`<span class="pill ok">On the shelf</span>` : i.status === 'checked_out' ? h`<span class="pill warn">Out${i.dueAt ? ' · due ' + fmtDate(i.dueAt) : ''}</span>` : i.status === 'on_hold' ? h`<span class="pill">On hold shelf</span>` : h`<span class="pill bad">${i.status.replace('_', ' ')}</span>`}
         ${staff && !offline && i.status !== 'checked_out' ? h`<select data-item="${i.barcode}" style="width:auto;padding:.3rem .6rem;border-radius:10px" aria-label="Change status">${['available', 'repair', 'lost', 'withdrawn'].map((s) => h`<option value="${s}" ${i.status === s ? raw('selected') : ''}>${s}</option>`)}</select>` : ''}</span></div>`)}</div>
       <div class="row" style="margin-top:1.4rem">
@@ -490,7 +512,7 @@ VIEWS.desk = () => {
   view(h`<div class="page-head"><div><h1>Circulation desk</h1><p>Scan or type. Press Enter to submit.</p></div></div>
   <div class="grid cols-2">
     <form class="card stack" id="checkout"><h2>Check out</h2>
-      <label class="field">Student card number<input type="text" name="card" id="card" placeholder="S20260001" autocomplete="off" autocapitalize="characters" required></label>
+      <label class="field">Student admission number<input type="text" name="card" id="card" placeholder="Admission number" autocomplete="off" required></label>
       <label class="field">Book barcode<input type="text" name="barcode" placeholder="B000001" autocomplete="off" autocapitalize="characters" required></label>
       <label class="check"><input type="checkbox" name="override"> Override blocks (fines, queue)</label>
       <button class="btn" type="submit">Check out</button><div id="out-result"></div></form>
@@ -507,15 +529,26 @@ const deskLog = (text) => { S.tmp.deskLog = [{ text, at: new Date().toLocaleTime
 
 /* ---------- staff: patrons ---------- */
 VIEWS.patrons = async () => {
-  view(h`<div class="page-head"><div><h1>Students</h1><p>Open a profile to see loans, fines and history.</p></div><button class="btn" data-act="new-patron">${ico('plus')} Add student</button></div>
-  <form class="searchbar" id="patronsearch" role="search"><input type="search" id="pq" placeholder="Name, username or batch" aria-label="Search students" value="${S.tmp.pq || ''}" autocomplete="off"><button class="btn" type="submit">${ico('search')} Find</button></form><div id="plist" class="card" style="margin-top:1.2rem"></div>`);
+  const patronView = S.tmp.patronView || 'table';
+  view(h`<div class="page-head"><div><h1>Students</h1><p>Open a profile to see loans, fines and history.</p></div><div class="row page-actions"><div class="view-toggle" role="group" aria-label="Student display"><button type="button" data-act="patron-view" data-v="table" aria-pressed="${patronView === 'table'}">${ico('list')} Table</button><button type="button" data-act="patron-view" data-v="grid" aria-pressed="${patronView === 'grid'}">${ico('grid')} Grid</button></div><button class="btn" data-act="new-patron">${ico('plus')} Add student</button></div></div>
+  <form class="searchbar" id="patronsearch" role="search"><input type="search" id="pq" placeholder="Name, admission number, username or batch" aria-label="Search students" value="${S.tmp.pq || ''}" autocomplete="off"><button class="btn" type="submit">${ico('search')} Find</button></form><div id="plist" class="card" style="margin-top:1.2rem"></div>`);
   loadPatrons();
 };
+function renderPatrons(patrons) {
+  const box = $('#plist'); if (!box) return;
+  const patronView = S.tmp.patronView || 'table';
+  box.innerHTML = (patrons.length ? patronView === 'grid' ? h`<div class="record-grid student-grid">${patrons.map((p) => h`<a class="record-card student-card" href="#patron/${p.id}">
+      <div class="record-card-head"><span class="avatar">${(p.name || '?')[0]}</span><div class="cell-title"><b>${p.name}</b><span>${p.username}${p.active ? '' : ' · deactivated'}</span></div></div>
+      <div class="record-details"><span><small>Admission no.</small>${p.cardNumber}</span><span><small>Batch / course</small>${[p.department, p.className].filter(Boolean).join(' · ') || '—'}</span></div>
+      <div class="record-stats"><span>Out <b>${p.loans}</b></span><span>Overdue <b>${p.overdue || 0}</b></span><span>Owes <b>${p.owed ? money(p.owed) : '—'}</b></span></div>
+    </a>`)}</div>` : h`<div class="table-wrap"><table><thead><tr><th>Student</th><th>Admission no.</th><th>Batch / course</th><th class="r">Out</th><th class="r">Overdue</th><th class="r">Owes</th></tr></thead><tbody>${patrons.map((p) => h`<tr style="cursor:pointer" data-act="open-patron" data-id="${p.id}"><td><div class="row" style="flex-wrap:nowrap"><span class="avatar" style="width:38px;height:38px;font-size:1rem">${(p.name || '?')[0]}</span><div class="cell-title"><b><a href="#patron/${p.id}">${p.name}</a></b><span>${p.username}${p.active ? '' : ' · deactivated'}</span></div></div></td><td class="num">${p.cardNumber}</td><td>${[p.department, p.className].filter(Boolean).join(' · ') || '—'}</td><td class="r num">${p.loans}</td><td class="r">${p.overdue ? h`<span class="pill bad">${p.overdue}</span>` : '—'}</td><td class="r num">${p.owed ? h`<b style="color:var(--bad)">${money(p.owed)}</b>` : '—'}</td></tr>`)}</tbody></table></div>` : emptyState('No students found.')).s;
+}
 async function loadPatrons() {
   const box = $('#plist'); if (!box) return;
   try {
     const { patrons } = await api('/staff/patrons?q=' + encodeURIComponent(S.tmp.pq || ''));
-    box.innerHTML = (patrons.length ? h`<div class="table-wrap"><table><thead><tr><th>Student</th><th>Card</th><th>Batch / course</th><th class="r">Out</th><th class="r">Overdue</th><th class="r">Owes</th></tr></thead><tbody>${patrons.map((p) => h`<tr style="cursor:pointer" data-act="open-patron" data-id="${p.id}"><td><div class="row" style="flex-wrap:nowrap"><span class="avatar" style="width:38px;height:38px;font-size:1rem">${p.name[0]}</span><div class="cell-title"><b><a href="#patron/${p.id}">${p.name}</a></b><span>${p.username}${p.active ? '' : ' · deactivated'}</span></div></div></td><td class="num">${p.cardNumber}</td><td>${[p.department, p.className].filter(Boolean).join(' · ') || '—'}</td><td class="r num">${p.loans}</td><td class="r">${p.overdue ? h`<span class="pill bad">${p.overdue}</span>` : '—'}</td><td class="r num">${p.owed ? h`<b style="color:var(--bad)">${money(p.owed)}</b>` : '—'}</td></tr>`)}</tbody></table></div>` : emptyState('No students found.')).s;
+    S.tmp.patrons = patrons;
+    renderPatrons(patrons);
   } catch (e) { box.innerHTML = h`<div class="error">${e.message}</div>`.s; }
 }
 VIEWS.patron = async (id) => {
@@ -523,7 +556,7 @@ VIEWS.patron = async (id) => {
   try {
     const d = await api('/staff/patrons/' + encodeURIComponent(id)); const p = d.patron;
     view(h`<p><a href="#patrons">← All students</a></p>
-    <div class="page-head" style="margin-top:.6rem"><div class="row" style="flex-wrap:nowrap"><span class="avatar">${p.name[0]}</span><div><h1 style="font-size:2rem">${p.name}</h1><p>${p.cardNumber} · ${[p.department, p.className].filter(Boolean).join(' · ') || 'No batch or course set'}${p.active ? '' : ' · deactivated'}</p></div></div>
+    <div class="page-head" style="margin-top:.6rem"><div class="row" style="flex-wrap:nowrap"><span class="avatar">${p.name[0]}</span><div><h1 style="font-size:2rem">${p.name}</h1><p>Admission no. ${p.cardNumber} · ${[p.department, p.className].filter(Boolean).join(' · ') || 'No batch or course set'}${p.active ? '' : ' · deactivated'}</p></div></div>
       <div class="row"><a class="btn" href="#desk" data-act="desk-for" data-card="${p.cardNumber}">Check out a book</a></div></div>
     <div class="grid cols-3"><div class="stat"><b>${d.loans.length}</b><span>Borrowed now</span></div><div class="stat ${d.loans.some((l) => l.overdue) ? 'alert' : 'good'}"><b>${d.loans.filter((l) => l.overdue).length}</b><span>Overdue</span></div><div class="stat ${d.owed ? 'alert' : ''}"><b>${money(d.owed)}</b><span>Unpaid${d.accruing ? ` · ${money(d.accruing)} building up` : ''}</span></div></div>
     <div class="card" style="margin-top:1rem"><h2>Borrowed now</h2>${d.loans.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Barcode</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${d.loans.map((l) => h`<tr><td class="cell-title"><b>${l.title}</b><span>${l.author}</span></td><td class="num">${l.barcode}</td><td>${fmtDate(l.dueAt)}</td><td>${dueBadge(l)}${l.accruedFine ? h` <span class="small muted">${money(l.accruedFine)} so far</span>` : ''}</td><td class="r">${l.canRenew ? h`<button class="btn small soft" data-act="staff-renew" data-id="${l.id}">Renew</button>` : ''}</td></tr>`)}</tbody></table></div>` : emptyState('Nothing borrowed.')}</div>
@@ -534,22 +567,31 @@ VIEWS.patron = async (id) => {
   } catch (e) { view(h`<div class="error">${e.message}</div>`); }
 };
 
-/* ---------- staff: loans + holds ---------- */
+/* ---------- staff: loans ---------- */
 VIEWS.loans = async () => {
   const mode = S.tmp.loanMode || 'out';
-  view(h`<div class="page-head"><div><h1>Loans</h1><p>Everything currently out of the library.</p></div><div class="tabs">${[['out', 'All out'], ['overdue', 'Overdue']].map(([k, l]) => h`<button data-act="loan-mode" data-v="${k}" aria-selected="${mode === k}">${l}</button>`)}</div></div><div class="card" id="loanbox">Loading…</div>`);
+  const loanView = S.tmp.loanView || 'table';
+  view(h`<div class="page-head"><div><h1>Loans</h1><p>Everything currently out of the library.</p></div><div class="page-actions">
+    <div class="tabs">${[['out', 'All out'], ['overdue', 'Overdue']].map(([k, l]) => h`<button type="button" data-act="loan-mode" data-v="${k}" aria-selected="${mode === k}">${l}</button>`)}</div>
+    <div class="view-toggle" role="group" aria-label="Loan display"><button type="button" data-act="loan-view" data-v="table" aria-pressed="${loanView === 'table'}">${ico('list')} Table</button><button type="button" data-act="loan-view" data-v="grid" aria-pressed="${loanView === 'grid'}">${ico('grid')} Grid</button></div>
+  </div></div><div class="card" id="loanbox">Loading…</div>`);
   try {
     const { loans } = await api('/staff/loans?mode=' + mode);
-    $('#loanbox').innerHTML = (loans.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Student</th><th>Due</th><th>Status</th><th class="r">Fine so far</th></tr></thead><tbody>${loans.map((l) => h`<tr><td class="cell-title"><b>${l.title}</b><span>${l.barcode}</span></td><td class="cell-title"><b><a href="#patron/${l.patronId}">${l.patronName}</a></b><span>${l.cardNumber}</span></td><td>${fmtDate(l.dueAt)}</td><td>${dueBadge(l)}${l.presumedLost ? h` <span class="pill bad">Likely lost</span>` : ''}</td><td class="r num">${l.accruedFine ? money(l.accruedFine) : '—'}</td></tr>`)}</tbody></table></div>` : emptyState(mode === 'overdue' ? 'No overdue books.' : 'No books are out.')).s;
+    S.tmp.loans = { mode, items: loans };
+    renderLoans(loans, mode);
   } catch (e) { $('#loanbox').innerHTML = h`<div class="error">${e.message}</div>`.s; }
 };
-VIEWS.holds = async () => {
-  view(h`<div class="page-head"><div><h1>Holds</h1><p>Reserved books and the hold shelf.</p></div></div><div class="card" id="holdbox">Loading…</div>`);
-  try {
-    const { holds } = await api('/staff/holds');
-    $('#holdbox').innerHTML = (holds.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Student</th><th>Reserved</th><th>Status</th></tr></thead><tbody>${holds.map((x) => h`<tr><td class="cell-title"><b>${x.title}</b></td><td>${x.patronName}</td><td>${fmtDate(x.createdAt)}</td><td>${x.status === 'waiting' ? h`<span class="pill ok">On hold shelf · ${x.barcode} · until ${fmtDate(x.expiresAt)}</span>` : h`<span class="pill">Queued</span>`}</td></tr>`)}</tbody></table></div>` : emptyState('No holds right now.')).s;
-  } catch (e) { $('#holdbox').innerHTML = h`<div class="error">${e.message}</div>`.s; }
-};
+function renderLoans(loans, mode) {
+  const box = $('#loanbox'); if (!box) return;
+  const loanView = S.tmp.loanView || 'table';
+  if (!loans.length) { box.innerHTML = emptyState(mode === 'overdue' ? 'No overdue books.' : 'No books are out.').s; return; }
+  box.innerHTML = (loanView === 'grid' ? h`<div class="record-grid loan-grid">${loans.map((l) => h`<article class="record-card loan-card">
+      <div class="record-card-head"><div class="cell-title"><b>${l.title}</b><span>${l.barcode}</span></div>${dueBadge(l)}</div>
+      <div class="loan-student"><span class="muted small">Student</span><a href="#patron/${l.patronId}"><b>${l.patronName}</b> · ${l.cardNumber}</a></div>
+      <div class="record-stats"><span>Due <b>${fmtDate(l.dueAt)}</b></span><span>Fine so far <b>${l.accruedFine ? money(l.accruedFine) : '—'}</b></span></div>
+      ${l.presumedLost ? h`<span class="pill bad">Likely lost</span>` : ''}
+    </article>`)}</div>` : h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Student</th><th>Due</th><th>Status</th><th class="r">Fine so far</th></tr></thead><tbody>${loans.map((l) => h`<tr><td class="cell-title"><b>${l.title}</b><span>${l.barcode}</span></td><td class="cell-title"><b><a href="#patron/${l.patronId}">${l.patronName}</a></b><span>${l.cardNumber}</span></td><td>${fmtDate(l.dueAt)}</td><td>${dueBadge(l)}${l.presumedLost ? h` <span class="pill bad">Likely lost</span>` : ''}</td><td class="r num">${l.accruedFine ? money(l.accruedFine) : '—'}</td></tr>`)}</tbody></table></div>`).s;
+}
 
 /* ---------- admin: settings, uploads ---------- */
 const SET_FIELDS = {
@@ -557,6 +599,17 @@ const SET_FIELDS = {
   Loans: [['loanDays', 'Loan period (days)', 'number'], ['maxRenewals', 'Renewals allowed', 'number'], ['maxLoans', 'Books per student', 'number'], ['maxHolds', 'Reservations per student', 'number'], ['holdWaitDays', 'Hold shelf wait (days)', 'number']],
   Fines: [['graceDays', 'Grace period (days)', 'number'], ['finePerDay', 'Fine per day', 'number'], ['maxFine', 'Maximum fine per book', 'number'], ['blockCheckoutAtFines', 'Pause new loans at unpaid total', 'number'], ['lostAfterDays', 'Treat as lost after (days late)', 'number'], ['lostCharge', 'Lost book charge', 'number']],
 };
+const SETTINGS_SECTIONS = [
+  ['library', 'Library'],
+  ['loans', 'Loans'],
+  ['fines', 'Fines'],
+  ['access', 'Access'],
+  ['shelves', 'Shelves'],
+  ['uploads', 'Upload data'],
+  ['backup', 'Export & backup'],
+  ['desktop', 'Desktop app'],
+];
+const SHELF_LIMIT = 65;
 VIEWS.inventory = async () => {
   const q = S.tmp.inventoryQ || '';
   view(h`<div class="page-head"><div><h1>Stock check</h1><p>Mark each physical copy found or missing. This is separate from its loan status.</p></div></div>
@@ -588,22 +641,55 @@ VIEWS.settings = async () => {
   view(h`<div class="page-head"><div><h1>Settings</h1><p>Loan rules, fines and data uploads.</p></div></div><div id="setbox" class="stack"><div class="empty">Loading…</div></div>`);
   try {
     const { settings: s } = await api('/admin/settings'); S.tmp.settings = s;
+    const shelfRanges = Array.isArray(s.shelfRanges) ? s.shelfRanges
+      : Array.from({ length: SHELF_LIMIT }, (_, index) => ({ shelf: index + 1, from: index === 0 ? '1' : '', to: index === 0 ? '89' : '' }));
+    const shelfCount = Math.max(1, ...shelfRanges.filter((range) => range && (range.from || range.to)).map((range) => Number(range.shelf)));
+    const settingFields = (group) => h`<div class="card"><h2>${group}</h2><div class="form-grid">${SET_FIELDS[group].map(([k, label, type]) => h`<label class="field">${label}<input type="${type}" name="${k}" value="${s[k]}" ${type === 'number' ? raw('min="0" step="1" inputmode="numeric"') : raw('maxlength="120"')} required></label>`)}</div>
+      ${group === 'Fines' ? h`<div class="fine-box" style="margin-top:1.2rem"><div><span class="muted">Preview</span><br><span id="finepreview"></span></div><label class="field" style="width:150px">Days late<input type="number" id="previewdays" value="10" min="0" max="365"></label></div>` : ''}</div>`;
     $('#setbox').innerHTML = h`
-    <form id="settingsform" class="stack">
-      ${Object.entries(SET_FIELDS).map(([group, fields]) => h`<div class="card"><h2>${group}</h2><div class="form-grid">${fields.map(([k, label, type]) => h`<label class="field">${label}<input type="${type}" name="${k}" value="${s[k]}" ${type === 'number' ? raw('min="0" step="1" inputmode="numeric"') : raw('maxlength="120"')} required></label>`)}</div>
-        ${group === 'Fines' ? h`<div class="fine-box" style="margin-top:1.2rem"><div><span class="muted">Preview</span><br><span id="finepreview"></span></div><label class="field" style="width:150px">Days late<input type="number" id="previewdays" value="10" min="0" max="365"></label></div>` : ''}</div>`)}
-      <div class="card"><h2>Access</h2><label class="check"><input type="checkbox" name="publicSearch" ${s.publicSearch ? raw('checked') : ''}> Let anyone search the catalogue without signing in</label></div>
-      <div class="row"><button class="btn" type="submit">Save settings</button></div>
-    </form>
-    <div class="card"><h2>Upload data</h2><p class="muted" style="margin-bottom:1rem">Import many records at once from a CSV file. Existing titles are matched by ISBN or title and author, then extra copies are added.</p>
-      <div class="grid cols-2">
-        <div class="dropzone" data-drop="catalog"><b>Books and copies</b><p class="hint" style="margin:.4rem 0 1rem">Add a single title with the form, or import many records from CSV. Columns: title, author, search_aliases (alternate scripts / transliterations separated by |), isbn, publisher, year, language, subjects, call_number, copies, location, shelf_number, description</p><button type="button" class="btn soft small" data-act="new-title">${ico('plus')} Add a book manually</button> <input type="file" id="f-catalog" accept=".csv,text/csv" class="sr-only"><label for="f-catalog" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog">Download template</button></div>
-        <div class="dropzone" data-drop="patrons"><b>Students</b><p class="hint" style="margin:.4rem 0 1rem">Columns: name, card_number, username, email, department, class</p><input type="file" id="f-patrons" accept=".csv,text/csv" class="sr-only"><label for="f-patrons" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="patrons">Download template</button></div>
-      </div><div id="importresult" style="margin-top:1rem"></div></div>
-    <div class="card"><h2>Export and backup</h2><div class="row"><a class="btn soft" href="/api/admin/export/catalog.csv" download>Catalogue (CSV)</a><a class="btn soft" href="/api/admin/export/backup.json" download>Full backup (JSON)</a></div><p class="hint" style="margin-top:.7rem">Backups leave out passwords and passkeys.</p></div>
-    <div class="card"><h2>Desktop application</h2><p class="muted" style="margin-bottom:1rem">Run the library portal as a standalone desktop app with its own window, taskbar icon, and offline catalogue shell.</p>
-      <div class="row">${isStandalone() ? h`<span class="pill ok">✓ Installed as application</span>` : h`<button class="btn" type="button" data-act="install-app">${ico('install')} Install as desktop app</button>`}<a class="btn soft" href="#install">Installation guide</a></div>
-    </div>`.s;
+    <form id="settingsform" class="settings-layout">
+      <nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
+        <button class="btn soft settings-menu-toggle" type="button" data-act="settings-menu" aria-expanded="false" aria-controls="settings-nav-items">${ico('menu')}<span>Settings sections</span></button>
+        <div class="settings-nav-items" id="settings-nav-items">
+          ${SETTINGS_SECTIONS.map(([key, label], index) => h`<button class="settings-nav-item" type="button" data-act="settings-section" data-v="${key}" aria-pressed="${index === 0}">${label}</button>`)}
+        </div>
+      </nav>
+      <div class="settings-content">
+        <section class="settings-panel" data-settings-section="library">${settingFields('Library')}</section>
+        <section class="settings-panel" data-settings-section="loans">${settingFields('Loans')}</section>
+        <section class="settings-panel" data-settings-section="fines">${settingFields('Fines')}</section>
+        <section class="settings-panel" data-settings-section="access"><div class="card"><h2>Access</h2><label class="check"><input type="checkbox" name="publicSearch" ${s.publicSearch ? raw('checked') : ''}> Let anyone search the catalogue without signing in</label></div></section>
+        <section class="settings-panel" data-settings-section="shelves">
+          <div class="card"><h2>Shelves</h2>
+            <p class="hint">Book Nos. 1–89 are assigned to Shelf 1. Set a start and end number for each shelf; leave End blank to assign one exact number. Overlapping ranges cannot be saved.</p>
+            <div class="shelf-range-grid" id="shelf-range-list" data-shelf-count="${shelfCount}">
+              ${Array.from({ length: shelfCount }, (_, index) => {
+                const range = shelfRanges[index] || { from: '', to: '' };
+                return h`<div class="shelf-range-row"><b>Shelf ${index + 1}</b>
+                  <label>Book No. from<input type="number" min="1" max="999999999" step="1" inputmode="numeric" data-shelf-start="${index + 1}" value="${range.from || ''}" aria-label="Shelf ${index + 1} book number start"></label>
+                  <label>Book No. to<input type="number" min="1" max="999999999" step="1" inputmode="numeric" data-shelf-end="${index + 1}" value="${range.to || ''}" aria-label="Shelf ${index + 1} book number end"></label></div>`;
+              })}
+            </div>
+            <button class="btn soft shelf-add" type="button" data-act="add-shelf">${ico('plus')} Add shelf</button>
+          </div>
+        </section>
+        <section class="settings-panel" data-settings-section="uploads">
+          <div class="card"><h2>Upload data</h2><p class="muted" style="margin-bottom:1rem">Re-importing updates matching titles and copies without duplicating them. Copies omitted from an upload are preserved, and loan/history records are retained.</p>
+            <div class="grid cols-2">
+              <div class="dropzone" data-drop="catalog"><b>Books and copies</b><p class="hint" style="margin:.4rem 0 1rem">CSV columns: title, author, book_number, shelf_number, language, classification, call_number, barcode, categories. Use one row per physical copy; categories are separated with |. The catalogue CSV export includes all books and their categories.</p><button type="button" class="btn soft small" data-act="new-title">${ico('plus')} Add a book manually</button> <input type="file" id="f-catalog" accept=".csv,text/csv" class="sr-only"><label for="f-catalog" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog">Download template</button></div>
+              <div class="dropzone" data-drop="patrons"><b>Students</b><p class="hint" style="margin:.4rem 0 1rem">Columns: name, admission_number, username, batch</p><input type="file" id="f-patrons" accept=".csv,text/csv" class="sr-only"><label for="f-patrons" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="patrons">Download template</button></div>
+            </div><div id="importresult" style="margin-top:1rem"></div></div>
+        </section>
+        <section class="settings-panel" data-settings-section="backup"><div class="card"><h2>Export and backup</h2><div class="row"><a class="btn soft" href="/api/admin/export/catalog.csv" download>All books and categories (CSV)</a><a class="btn soft" href="/api/admin/export/backup.json" download>Full backup (JSON)</a></div><p class="hint" style="margin-top:.7rem">Backups leave out passwords and passkeys.</p></div></section>
+        <section class="settings-panel" data-settings-section="desktop"><div class="card"><h2>Desktop application</h2><p class="muted" style="margin-bottom:1rem">Run the library portal as a standalone desktop app with its own window, taskbar icon, and offline catalogue shell.</p>
+          <div class="row">${isStandalone() ? h`<span class="pill ok">✓ Installed as application</span>` : h`<button class="btn" type="button" data-act="install-app">${ico('install')} Install as desktop app</button>`}<a class="btn soft" href="#install">Installation guide</a></div>
+        </div></section>
+        <div class="settings-actions"><button class="btn" type="submit">Save settings</button></div>
+      </div>
+    </form>`.s;
+    const selectedSection = SETTINGS_SECTIONS.some(([key]) => key === S.tmp.settingsSection) ? S.tmp.settingsSection : 'library';
+    const selectedButton = $(`[data-act="settings-section"][data-v="${selectedSection}"]`);
+    if (selectedButton) selectedButton.click();
     updateFinePreview();
   } catch (e) { $('#setbox').innerHTML = h`<div class="error">${e.message}</div>`.s; }
 };
@@ -614,8 +700,8 @@ function updateFinePreview() {
   $('#finepreview').innerHTML = h`A book returned <b>${days}</b> days late costs <b style="color:var(--red)">${cur}${amt}</b> <span class="muted">(${bill} billable days × ${cur}${n('finePerDay')}, max ${cur}${n('maxFine')})</span>`.s;
 }
 const TEMPLATES = {
-  catalog: 'title,author,search_aliases,isbn,publisher,year,language,subjects,call_number,copies,location,shelf_number,description\r\n"Example Book","A. Writer","Example alternate title|Example transliteration",9780000000002,"Example Press",2024,English,"Fiction|Classics","823 WRI",2,"Main Shelves","823 WRI 001","A short summary."\r\n',
-  patrons: 'name,card_number,username,email,department,class\r\n"Example Student",S20260101,example.student,example@example.org,"BSc Physics","Year 1"\r\n',
+  catalog: 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"Example Book","A. Writer",BK-001,"823 WRI",English,"1 - General knowledge","823 WRI",B000001,"Science|Biology"\r\n',
+  patrons: 'name,admission_number,username,batch\r\n"Example Student",S20260101,example.student,"Year 1"\r\n',
 };
 async function runImport(kind, file) {
   const out = $('#importresult');
@@ -626,7 +712,11 @@ async function runImport(kind, file) {
     const csv = await file.text();
     const r = await api('/admin/import/' + kind, { method: 'POST', body: { csv } });
     S.tmp.creds = r.credentials || null;
-    out.innerHTML = h`<div class="desk-result"><b>${kind === 'catalog' ? `${r.titlesCreated} new titles, ${r.itemsCreated} copies added` : `${r.created} students created`}</b>${r.skipped ? h`<span>${r.skipped} rows skipped</span>` : ''}
+    out.innerHTML = h`<div class="desk-result"><b>${kind === 'catalog'
+      ? `${r.titlesCreated} titles added, ${r.titlesUpdated} titles updated, ${r.itemsCreated} copies added, ${r.itemsUpdated} copies updated`
+      : `${r.created} students created`}</b>${r.skipped ? h`<span>${r.skipped} rows skipped</span>` : ''}
+      ${kind === 'catalog' && r.notInCsvCount ? h`<div class="hint" role="status"><b>${r.notInCsvCount} existing copies were not in this CSV.</b> They were preserved and not deleted.
+        ${r.notInCsv && r.notInCsv.length ? h`<ul style="margin:.4rem 0 0;padding-left:1.2rem">${r.notInCsv.map((copy) => h`<li>${copy.title} · Book No. ${copy.bookNumber || 'not recorded'} · Barcode ${copy.barcode}</li>`)}</ul>` : ''}</div>` : ''}
       ${r.errors && r.errors.length ? h`<ul style="margin:.4rem 0 0;padding-left:1.2rem">${r.errors.map((x) => h`<li>${x}</li>`)}</ul>` : ''}
       ${r.credentials && r.credentials.length ? h`<div style="margin-top:.6rem"><button class="btn small" data-act="download-creds">Download sign-in details (CSV)</button><p class="hint">Temporary passwords are shown only now. Students must change them at first sign-in.</p></div>` : ''}</div>`.s;
     toast('Upload finished', 'ok');
@@ -637,10 +727,10 @@ function downloadBlob(name, text, type = 'text/csv') { const a = document.create
 /* ---------- admin: accounts + audit ---------- */
 VIEWS.users = async () => {
   const role = S.tmp.userRole || 'staff';
-  view(h`<div class="page-head"><div><h1>Accounts</h1><p>Create staff, reset passwords and switch accounts off.</p></div><div class="row">${!isStandalone() ? h`<button class="btn soft" data-act="install-app">${ico('install')} Install app</button>` : ''}<div class="tabs">${[['staff', 'Staff'], ['student', 'Students']].map(([k, l]) => h`<button data-act="user-role" data-v="${k}" aria-selected="${role === k}">${l}</button>`)}</div><button class="btn" data-act="new-staff">${ico('plus')} Add staff</button></div></div><div class="card" id="userbox">Loading…</div>`);
+  view(h`<div class="page-head"><div><h1>Accounts</h1><p>Manage accounts, reset passwords and switch accounts off.</p></div><div class="row">${!isStandalone() ? h`<button class="btn soft" data-act="install-app">${ico('install')} Install app</button>` : ''}<div class="tabs">${[['staff', 'Staff'], ['student', 'Students']].map(([k, l]) => h`<button data-act="user-role" data-v="${k}" aria-selected="${role === k}">${l}</button>`)}</div><button class="btn" data-act="${role === 'student' ? 'new-patron' : 'new-staff'}">${ico('plus')} ${role === 'student' ? 'Add student' : 'Add staff'}</button></div></div><div class="card" id="userbox">Loading…</div>`);
   try {
     const { users } = await api('/admin/users' + (role === 'student' ? '?role=student' : ''));
-    $('#userbox').innerHTML = (users.length ? h`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Passkeys</th><th>Last sign-in</th><th></th></tr></thead><tbody>${users.map((u) => h`<tr><td class="cell-title"><b>${u.name}</b><span>${u.email || ''}</span></td><td>${u.username}</td><td><span class="pill">${u.role}</span> ${u.active ? '' : h`<span class="pill bad">off</span>`}</td><td class="num">${u.passkeys}</td><td class="small muted">${u.lastLogin ? fmtTime(u.lastLogin) : 'never'}</td>
+    $('#userbox').innerHTML = (users.length ? h`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Passkeys</th><th>Last sign-in</th><th></th></tr></thead><tbody>${users.map((u) => h`<tr><td class="cell-title"><b>${u.name}</b><span>${role === 'student' ? `Batch: ${u.className || 'not set'}` : u.email || ''}</span></td><td>${u.username}</td><td><span class="pill">${u.role}</span> ${u.active ? '' : h`<span class="pill bad">off</span>`}</td><td class="num">${u.passkeys}</td><td class="small muted">${u.lastLogin ? fmtTime(u.lastLogin) : 'never'}</td>
       <td class="r"><div class="row" style="justify-content:flex-end;gap:.3rem">${u.id === S.me.id ? h`<span class="muted small">You</span>` : h`<button class="btn small soft" data-act="reset-pw" data-id="${u.id}">Reset password</button>${u.passkeys ? h`<button class="btn small ghost" data-act="clear-keys" data-id="${u.id}">Clear passkeys</button>` : ''}<button class="btn small ghost" data-act="toggle-user" data-id="${u.id}" data-on="${u.active}">${u.active ? 'Deactivate' : 'Activate'}</button>`}</div></td></tr>`)}</tbody></table></div>` : emptyState('No accounts.')).s;
   } catch (e) { $('#userbox').innerHTML = h`<div class="error">${e.message}</div>`.s; }
 };
@@ -745,11 +835,12 @@ async function addPasskey() {
 
 /* ============ forms: modals ============ */
 function patronForm() {
-  openModal(h`<h2>Add a student</h2><form class="stack" id="newpatron" style="margin-top:1rem"><div class="form-grid">
+  openModal(h`<h2>Add a student</h2><form class="stack" id="newpatron" novalidate style="margin-top:1rem"><div class="form-grid">
     <label class="field">Full name<input type="text" name="name" required minlength="2" maxlength="80"></label>
-    <label class="field">Username<input type="text" name="username" required maxlength="40" autocapitalize="none" spellcheck="false"></label>
+    <label class="field">Admission number<input type="text" name="admissionNumber" required maxlength="20"></label>
+    <label class="field">Username<input type="text" name="username" required minlength="3" maxlength="40" autocapitalize="none" spellcheck="false"></label>
     <label class="field">Batch<input type="text" name="batch" required maxlength="40"></label></div>
-    <div id="m-err" class="error hidden"></div><button class="btn" type="submit">Create student</button></form>`);
+    <div id="m-err" class="error hidden" role="alert" aria-live="assertive"></div><button class="btn" type="submit">Create student</button></form>`);
 }
 function staffForm() {
   openModal(h`<h2>Add staff</h2><form class="stack" id="newstaff" style="margin-top:1rem"><div class="form-grid">
@@ -762,26 +853,35 @@ function secretModal(title, line, pw) {
   openModal(h`<h2>${title}</h2><p style="margin:1rem 0">${line}</p><p><span class="secret">${pw}</span></p><p class="hint" style="margin-top:1rem">Share this once. It is not shown again, and they must choose a new password at first sign-in.</p><div class="row" style="margin-top:1rem"><button class="btn" data-act="close-modal">Done</button></div>`);
 }
 function copyForm(id) {
-  openModal(h`<h2>Add a copy</h2><form class="stack" id="newcopy" data-id="${id}" style="margin-top:1rem"><label class="field">Barcode<input type="text" name="barcode" placeholder="Leave blank to generate" maxlength="40"></label><label class="field">Location<input type="text" name="location" value="Main Shelves" maxlength="60"></label><label class="field">Shelf number<input type="text" name="shelfNumber" maxlength="40"></label><div id="m-err" class="error hidden"></div><button class="btn" type="submit">Add copy</button></form>`);
+  openModal(h`<h2>Add a copy</h2><form class="stack" id="newcopy" data-id="${id}" style="margin-top:1rem"><label class="field">Book number<input type="text" name="bookNumber" maxlength="40"></label><label class="field">Barcode<input type="text" name="barcode" placeholder="Leave blank to generate" maxlength="40"></label><label class="field">Location<input type="text" name="location" value="Main Shelves" maxlength="60"></label><label class="field">Shelf number<input type="text" name="shelfNumber" maxlength="40"></label><div id="m-err" class="error hidden"></div><button class="btn" type="submit">Add copy</button></form>`);
 }
 function titleForm() {
   openModal(h`<h2>Add a book</h2><form class="stack" id="newtitle" style="margin-top:1rem"><div class="form-grid">
-    <label class="field">Title<input type="text" name="title" required maxlength="200"></label><label class="field">Author<input type="text" name="author" maxlength="150"></label>
+    <label class="field">Title<input type="text" name="title" required maxlength="200"></label><label class="field">Book number (first copy)<input type="text" name="bookNumber" maxlength="40"></label><label class="field">Author<input type="text" name="author" maxlength="150"></label>
     <label class="field">ISBN<input type="text" name="isbn" maxlength="20"></label><label class="field">Publisher<input type="text" name="publisher" maxlength="100"></label>
-    <label class="field">Year<input type="number" name="year" min="1000" max="2100"></label><label class="field">Language<input type="text" name="language" value="English" maxlength="40"></label>
+    <label class="field">Year<input type="number" name="year" min="1000" max="2100"></label><label class="field">Language<input type="text" name="language" value="English" maxlength="40"></label><label class="field">Classification<input type="text" name="classification" maxlength="100"></label>
     <label class="field">Call number<input type="text" name="callNumber" maxlength="40"></label><label class="field">Shelf number<input type="text" name="shelfNumber" maxlength="40"></label><label class="field">Location<input type="text" name="location" value="Main Shelves" maxlength="60"></label><label class="field">Copies<input type="number" name="copies" value="1" min="1" max="20"></label></div>
+    <label class="field">Barcode for first copy<input type="text" name="barcode" maxlength="40"><span class="hint">Leave blank to generate. Book number and barcode apply to the first copy; add other copies separately to enter their details.</span></label>
     <label class="field">Alternate names and transliterations<input type="text" name="searchAliases" placeholder="Separate variants with | (Arabic, Malayalam, Urdu, romanized names…)" maxlength="1000"></label>
     <label class="field">Subjects<input type="text" name="subjects" placeholder="Physics, Cosmology" maxlength="200"></label>
     <label class="field">Description<textarea name="description" maxlength="1500"></textarea></label>
     <div id="m-err" class="error hidden"></div><button class="btn" type="submit">Add to catalogue</button></form>`);
 }
-const mErr = (m) => { const e = $('#m-err'); if (e) { e.textContent = m; e.classList.remove('hidden'); } };
+const mErr = (m, scope = document) => { const e = $('#m-err', scope); if (e) { e.textContent = m; e.classList.remove('hidden'); } else toast(m, 'err'); };
 const formData = (f) => Object.fromEntries(new FormData(f).entries());
 
 /* ============ events ============ */
+function closeMobileMenu() {
+  const menu = $('#mobile-menu');
+  if (menu && menu.open) menu.close();
+  const toggle = $('[data-act="open-mobile-menu"]');
+  if (toggle) toggle.setAttribute('aria-expanded', 'false');
+}
 const ACTIONS = {
   'install-app': installApp,
   'install-help': installHelpNav,
+  'open-mobile-menu': (el) => { const menu = $('#mobile-menu'); if (menu && !menu.open) { menu.showModal(); el.setAttribute('aria-expanded', 'true'); } },
+  'close-mobile-menu': closeMobileMenu,
   logout: async () => { try { await api('/auth/logout', { method: 'POST', body: {} }); } catch {} S.me = null; S.csrf = null; history.replaceState(null, '', '/app'); render(); },
   role: (el) => { authRole = el.dataset.role; const u = $('#u') && $('#u').value; renderPublic(); if (u) $('#u').value = u; },
   'passkey-login': passkeyLogin,
@@ -799,6 +899,39 @@ const ACTIONS = {
   },
   'inventory-filter': (el) => { S.tmp.inventoryStatus = el.dataset.v; S.tmp.inventoryPage = 1; loadInventory(); },
   'inventory-page': (el) => { S.tmp.inventoryPage = Number(el.dataset.v); loadInventory(); },
+  'patron-view': (el) => { S.tmp.patronView = el.dataset.v; renderPatrons(S.tmp.patrons || []); $$('[data-act="patron-view"]').forEach((button) => button.setAttribute('aria-pressed', String(button === el))); },
+  'loan-view': (el) => {
+    S.tmp.loanView = el.dataset.v;
+    const cachedLoans = S.tmp.loans;
+    if (cachedLoans && cachedLoans.mode === (S.tmp.loanMode || 'out')) renderLoans(cachedLoans.items, cachedLoans.mode);
+    $$('[data-act="loan-view"]').forEach((button) => button.setAttribute('aria-pressed', String(button === el)));
+  },
+  'settings-menu': (el) => {
+    const nav = $('#settings-nav');
+    const expanded = el.getAttribute('aria-expanded') === 'true';
+    nav.classList.toggle('is-open', !expanded);
+    el.setAttribute('aria-expanded', String(!expanded));
+  },
+  'settings-section': (el) => {
+    S.tmp.settingsSection = el.dataset.v;
+    $$('[data-settings-section]').forEach((panel) => { panel.hidden = panel.dataset.settingsSection !== el.dataset.v; });
+    $$('[data-act="settings-section"]').forEach((button) => button.setAttribute('aria-pressed', String(button === el)));
+    const nav = $('#settings-nav');
+    nav.classList.remove('is-open');
+    const menuToggle = $('[data-act="settings-menu"]', nav);
+    menuToggle.setAttribute('aria-expanded', 'false');
+    $('span', menuToggle).textContent = el.textContent.trim();
+  },
+  'add-shelf': () => {
+    const list = $('#shelf-range-list');
+    const count = Number(list.dataset.shelfCount);
+    if (count >= SHELF_LIMIT) { toast(`You can configure up to ${SHELF_LIMIT} shelves.`, 'err'); return; }
+    const shelf = count + 1;
+    list.insertAdjacentHTML('beforeend', h`<div class="shelf-range-row"><b>Shelf ${shelf}</b>
+      <label>Book No. from<input type="number" min="1" max="999999999" step="1" inputmode="numeric" data-shelf-start="${shelf}" value="" aria-label="Shelf ${shelf} book number start"></label>
+      <label>Book No. to<input type="number" min="1" max="999999999" step="1" inputmode="numeric" data-shelf-end="${shelf}" value="" aria-label="Shelf ${shelf} book number end"></label></div>`.s);
+    list.dataset.shelfCount = String(shelf);
+  },
   page: (el) => { Q.page = Number(el.dataset.v); runSearch(); scrollTo({ top: 0, behavior: 'smooth' }); },
   reserve: async (el) => { try { await api('/me/holds', { method: 'POST', body: { biblioId: Number(el.dataset.id) } }); toast('Reserved. We will tell you at the desk when it is ready.', 'ok'); openBook(el.dataset.id); } catch (e) { toast(e.message, 'err'); } },
   'cancel-hold': async (el) => { try { await api('/me/holds/' + el.dataset.id, { method: 'DELETE' }); toast('Reservation cancelled', 'ok'); if (el.dataset.bib) openBook(el.dataset.bib); else VIEWS.account(); } catch (e) { toast(e.message, 'err'); } },
@@ -823,11 +956,18 @@ const ACTIONS = {
   template: (el) => downloadBlob(el.dataset.v + '-template.csv', TEMPLATES[el.dataset.v]),
   'download-creds': async () => { try { const t = await api('/admin/csv-credentials', { method: 'POST', body: { rows: S.tmp.creds || [] }, text: true }); downloadBlob('student-sign-in-details.csv', t); } catch (e) { toast(e.message, 'err'); } },
 };
-document.addEventListener('click', (e) => { const el = e.target.closest('[data-act]'); if (!el) return; const fn = ACTIONS[el.dataset.act]; if (!fn) return; if (el.tagName === 'BUTTON' || el.dataset.act === 'scrim') e.preventDefault(); fn(el, e); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('click', (e) => {
+  if (e.target.id === 'mobile-menu') { closeMobileMenu(); return; }
+  const el = e.target.closest('[data-act]'); if (!el) return; const fn = ACTIONS[el.dataset.act]; if (!fn) return; if (el.tagName === 'BUTTON' || el.dataset.act === 'scrim') e.preventDefault(); fn(el, e);
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeMobileMenu(); } });
 document.addEventListener('change', async (e) => {
   const t = e.target;
   if (t.dataset && t.dataset.item) { try { await api('/staff/items/' + encodeURIComponent(t.dataset.item), { method: 'PATCH', body: { status: t.value } }); toast('Copy updated', 'ok'); } catch (err) { toast(err.message, 'err'); } }
+  if (t.dataset && t.dataset.bookItem) {
+    try { await api('/staff/items/' + encodeURIComponent(t.dataset.bookItem), { method: 'PATCH', body: { bookNumber: t.value.trim() } }); toast('Book number saved', 'ok'); }
+    catch (err) { toast(err.message, 'err'); }
+  }
   if (t.dataset && t.dataset.shelfItem) {
     try { await api('/staff/items/' + encodeURIComponent(t.dataset.shelfItem), { method: 'PATCH', body: { shelfNumber: t.value.trim() } }); toast('Shelf number saved', 'ok'); }
     catch (err) { toast(err.message, 'err'); }
@@ -877,7 +1017,21 @@ document.addEventListener('submit', async (e) => {
       } catch (err) { box.innerHTML = h`<div class="desk-result err"><b>Not checked in</b><span>${err.message}</span></div>`.s; }
       return;
     }
-    if (id === 'newpatron') { try { const r = await api('/staff/patrons', { method: 'POST', body: formData(f) }); closeModal(); secretModal('Student created', `${r.patron.name} · card ${r.patron.cardNumber} · username ${r.patron.username}. Temporary password:`, r.tempPassword); if (route().name === 'patrons') loadPatrons(); } catch (err) { mErr(err.message); } return; }
+    if (id === 'newpatron') {
+      const invalid = f.querySelector(':invalid');
+      if (invalid) { mErr(invalid.validationMessage, f); invalid.focus(); return; }
+      const error = $('#m-err', f); error.textContent = ''; error.classList.add('hidden');
+      setBusy(btn, true, 'Creating…');
+      try {
+        const r = await api('/staff/patrons', { method: 'POST', body: formData(f) });
+        closeModal();
+        secretModal('Student created', `${r.patron.name} · admission no. ${r.patron.cardNumber} · username ${r.patron.username}. Temporary password:`, r.tempPassword);
+        if (route().name === 'patrons') loadPatrons();
+        else if (route().name === 'users') VIEWS.users();
+      } catch (err) { mErr(err.message, f); }
+      finally { setBusy(btn, false); }
+      return;
+    }
     if (id === 'newstaff') { try { const r = await api('/admin/users', { method: 'POST', body: formData(f) }); closeModal(); secretModal('Account created', `${r.user.name} (${r.user.role}), username ${r.user.username}. Temporary password:`, r.tempPassword); if (route().name === 'users') VIEWS.users(); } catch (err) { mErr(err.message); } return; }
     if (id === 'newcopy') { try { const r = await api('/staff/items', { method: 'POST', body: { ...formData(f), biblioId: Number(f.dataset.id) } }); toast('Added copy ' + r.barcode, 'ok'); openBook(f.dataset.id); } catch (err) { mErr(err.message); } return; }
     if (id === 'newtitle') { try { const r = await api('/staff/biblio', { method: 'POST', body: formData(f) }); closeModal(); toast(`Added. Barcodes: ${r.barcodes.join(', ')}`, 'ok'); if (window.ReactPortal.refreshCatalogue) window.ReactPortal.refreshCatalogue(); else runSearch(); } catch (err) { mErr(err.message); } return; }
@@ -886,7 +1040,17 @@ document.addEventListener('submit', async (e) => {
       const body = {}; for (const [k, v] of new FormData(f).entries()) body[k] = v;
       for (const g of Object.values(SET_FIELDS)) for (const [k, , type] of g) if (type === 'number') body[k] = Number(body[k]);
       body.publicSearch = f.publicSearch.checked;
-      setBusy(btn, true, 'Saving…'); try { const r = await api('/admin/settings', { method: 'PUT', body }); S.cfg = { ...S.cfg, ...r.settings }; toast('Settings saved', 'ok'); } catch (err) { toast(err.message, 'err'); } setBusy(btn, false); return;
+      body.shelfRanges = Array.from({ length: SHELF_LIMIT }, (_, index) => ({
+        shelf: index + 1,
+        from: ($(`[data-shelf-start="${index + 1}"]`, f) || {}).value || '',
+        to: ($(`[data-shelf-end="${index + 1}"]`, f) || {}).value || '',
+      }));
+      setBusy(btn, true, 'Saving…'); try {
+        const r = await api('/admin/settings', { method: 'PUT', body });
+        S.cfg = { ...S.cfg, ...r.settings };
+        toast(r.shelfAssignmentsUpdated ? `Settings saved. Mapped ${r.shelfAssignmentsUpdated} copies to shelves.` : 'Settings saved', 'ok');
+      } catch (err) { toast(err.message, 'err'); }
+      setBusy(btn, false); return;
     }
     if (id === 'pwform') { const eb = $('#pw-err'); eb.classList.add('hidden'); try { await api('/auth/password', { method: 'POST', body: { current: f.current.value, next: f.next.value } }); f.reset(); toast('Password updated. Other devices were signed out.', 'ok'); } catch (err) { eb.textContent = err.message; eb.classList.remove('hidden'); } return; }
   } catch (err) { toast(err.message, 'err'); }
@@ -909,7 +1073,7 @@ VIEWS.search = () => {
 const baseDesk = VIEWS.desk;
 VIEWS.desk = () => { baseDesk(); if (S.tmp.prefillCard) { $('#card').value = S.tmp.prefillCard; S.tmp.prefillCard = null; const b = $('#checkout [name=barcode]'); if (b) b.focus(); } };
 
-addEventListener('hashchange', () => { closeModal(); render(); scrollTo(0, 0); });
+addEventListener('hashchange', () => { closeModal(); closeMobileMenu(); render(); scrollTo(0, 0); });
 
 /* ============ boot ============ */
 (async () => {

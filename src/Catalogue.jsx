@@ -29,12 +29,11 @@ function Availability({ book }) {
 
 function BookCard({ book, index, onOpen }) {
   return (
-    <button className="book" data-id={book.id} style={{ '--i': index }} onClick={() => onOpen(book.id)}>
+    <button className="book catalogue-record" data-id={book.id} style={{ '--i': index }} onClick={() => onOpen(book)}>
       <BookCover title={book.title} />
       <div className="book-info">
-        <h3>{book.title}</h3>
-        <span className="by">{book.author}{book.year ? ` · ${book.year}` : ''}</span>
-        <span className="muted small">{book.callNumber}</span>
+        <h3>{book.title || 'Untitled'}</h3>
+        <span className="by">{book.author || 'Author not recorded'}</span>
         <div><Availability book={book} /></div>
       </div>
     </button>
@@ -54,7 +53,7 @@ function offlineResults(catalogue, query) {
     subject: (book) => book.subjects || [],
     isbn: (book) => [book.isbn],
     callno: (book) => [book.callNumber],
-    all: (book) => [book.title, book.author, ...(book.searchAliases || []), ...(book.subjects || []), book.isbn, book.callNumber, book.publisher, book.description],
+    all: (book) => [book.title, book.author, book.classification, ...(book.searchAliases || []), ...(book.subjects || []), ...(book.items || []).flatMap((item) => [item.bookNumber, item.barcode]), book.isbn, book.callNumber, book.publisher, book.description],
   };
   const matched = catalogue.books.filter((book) => {
     if (query.available && !book.available) return false;
@@ -80,13 +79,22 @@ function offlineResults(catalogue, query) {
   };
 }
 
-function BookGrid({ books, onOpen }) {
-  return <div className="books">{books.map((book, index) => <BookCard key={book.id} book={book} index={index} onOpen={onOpen} />)}</div>;
+function BookGrid({ books, onOpen, className = '' }) {
+  return <div className={`books${className ? ` ${className}` : ''}`}>{books.map((book, index) => <BookCard key={book.id} book={book} index={index} onOpen={onOpen} />)}</div>;
+}
+
+function shelfIndex(value, bookNumber) {
+  const match = String(value || '').trim().match(/^(?:shelf\s*)?0*(\d{1,2})$/i);
+  const number = match ? Number(match[1]) : 0;
+  if (number >= 1 && number <= 65) return number;
+  const bookNo = String(bookNumber || '').trim();
+  const numericBookNo = /^\d+$/.test(bookNo) ? Number(bookNo) : 0;
+  return numericBookNo >= 1 && numericBookNo <= 89 ? 1 : null;
 }
 
 function CatalogueFilters({ data, query, update }) {
   return (
-    <div className="filters">
+    <div className="filters catalogue-filters">
       <button className="chip" aria-pressed={query.available} onClick={() => update({ available: !query.available })}>In now</button>
       {data.facets.languages.length > 1 && data.facets.languages.map((language) => (
         <button key={language.name} className="chip" aria-pressed={query.language === language.name} onClick={() => update({ language: query.language === language.name ? '' : language.name })}>
@@ -130,7 +138,7 @@ function CopyDetails({ book, staff, onRefresh }) {
     setSavingBarcode(barcode);
     try {
       await api(`/staff/items/${encodeURIComponent(barcode)}`, { method: 'PATCH', body: patch });
-      toast(patch.shelfNumber !== undefined ? 'Shelf number saved' : 'Copy updated', 'ok');
+      toast(patch.bookNumber !== undefined ? 'Book number saved' : patch.shelfNumber !== undefined ? 'Shelf number saved' : 'Copy updated', 'ok');
       await onRefresh();
     } catch (err) {
       toast(err.message, 'err');
@@ -142,22 +150,29 @@ function CopyDetails({ book, staff, onRefresh }) {
 
   return (
     <>
-      <h3 style={{ marginTop: '1.2rem', fontSize: '1.05rem' }}>Copies and shelf numbers</h3>
+      <h3 style={{ marginTop: '1.2rem', fontSize: '1.05rem' }}>Copies and identifiers</h3>
       <div className="copies">
         {(book.items || []).map((item) => (
           <div className="copy" key={item.id || item.barcode}>
-            <span>
-              <b>Shelf number: {item.shelfNumber || 'Not recorded'}</b>
-              <span className="muted small"> · {item.location || 'Library'}</span>
+            <div className="grow">
+              <dl className="kv">
+                <dt>Book number</dt><dd>{item.bookNumber || 'Not recorded'}</dd>
+                <dt>Shelf number</dt><dd>{item.shelfNumber || 'Not recorded'}</dd>
+                <dt>Barcode</dt><dd>{item.barcode || 'Not recorded'}</dd>
+              </dl>
               {staff && item.barcode && <>
-                <span className="muted small"> · {item.barcode}</span>
+                <label className="field small" style={{ maxWidth: 180, marginTop: '.4rem' }}>Edit book number
+                  <input type="text" defaultValue={item.bookNumber || ''} maxLength="40" aria-label={`Book number for ${item.barcode}`} onBlur={(event) => {
+                    if (event.target.value.trim() !== (item.bookNumber || '')) patchItem(item.barcode, { bookNumber: event.target.value.trim() });
+                  }} disabled={savingBarcode === item.barcode} />
+                </label>
                 <label className="field small" style={{ maxWidth: 180, marginTop: '.4rem' }}>Edit shelf number
                   <input type="text" defaultValue={item.shelfNumber || ''} maxLength="40" aria-label={`Shelf number for ${item.barcode}`} onBlur={(event) => {
                     if (event.target.value.trim() !== (item.shelfNumber || '')) patchItem(item.barcode, { shelfNumber: event.target.value.trim() });
                   }} disabled={savingBarcode === item.barcode} />
                 </label>
               </>}
-            </span>
+            </div>
             <span className="row" style={{ gap: '.4rem' }}>
               {item.status === 'available' ? <span className="pill ok">On the shelf</span>
                 : item.status === 'checked_out' ? <span className="pill warn">Out{item.dueAt ? ` · due ${new Date(item.dueAt).toLocaleDateString()}` : ''}</span>
@@ -175,6 +190,7 @@ function CopyDetails({ book, staff, onRefresh }) {
       {adding ? (
         <form className="card stack" onSubmit={addCopy} style={{ marginTop: '1rem' }}>
           <h3>Add a copy</h3>
+          <label className="field">Book number<input name="bookNumber" maxLength="40" /></label>
           <label className="field">Barcode<input name="barcode" maxLength="40" placeholder="Leave blank to generate" /></label>
           <label className="field">Location<input name="location" maxLength="60" defaultValue="Main Shelves" /></label>
           <label className="field">Shelf number<input name="shelfNumber" maxLength="40" /></label>
@@ -229,22 +245,20 @@ function BookDetails({ book, staff, student, offline, onClose, onRefresh }) {
     <div className="scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="modal" role="dialog" aria-modal="true" tabIndex="-1">
         <button className="modal-x" onClick={onClose} aria-label="Close">×</button>
-        <h2>{book.title}</h2><p className="muted">{book.author}</p>
+        <h2>Book details</h2>
         {offline && <p className="hint">Saved catalogue record. Availability may have changed; reservations need an internet connection.</p>}
         <div className="detail-top"><BookCover title={book.title} big />
           <div className="grow stack" style={{ gap: '.8rem' }}>
             <div className="row"><Availability book={book} />{book.holds ? <span className="pill">{book.holds} waiting</span> : null}</div>
             <dl className="kv">
+              <dt>Title</dt><dd>{book.title || '—'}</dd>
+              <dt>Author</dt><dd>{book.author || '—'}</dd>
+              <dt>Language</dt><dd>{book.language || '—'}</dd>
+              <dt>Classification</dt><dd>{book.classification || '—'}</dd>
               <dt>Call number</dt><dd>{book.callNumber || '—'}</dd>
-              <dt>Published</dt><dd>{[book.publisher, book.year].filter(Boolean).join(', ') || '—'}</dd>
-              <dt>Language</dt><dd>{book.language}</dd>
-              <dt>ISBN</dt><dd>{book.isbn || '—'}</dd>
-              <dt>Subjects</dt><dd>{(book.subjects || []).join(', ') || '—'}</dd>
-              <dt>Also searched as</dt><dd>{(book.searchAliases || []).join(', ') || '—'}</dd>
             </dl>
           </div>
         </div>
-        {book.description && <p>{book.description}</p>}
         <CopyDetails book={book} staff={staff && !offline} onRefresh={onRefresh} />
         <div className="row" style={{ marginTop: '1.4rem' }}>
           {student && !offline && (book.myHold
@@ -271,6 +285,12 @@ export default function Catalogue({ staff = false, student = false, libraryName 
   const [catalogueStatus, setCatalogueStatus] = useState('');
   const [selectedBook, setSelectedBook] = useState(null);
   const [requestNumber, setRequestNumber] = useState(0);
+  const [browseTab, setBrowseTab] = useState('books');
+  const [allBooks, setAllBooks] = useState([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState('');
+  const [selectedShelf, setSelectedShelf] = useState(null);
+  const [selectedClass, setSelectedClass] = useState('All books');
 
   const refresh = useCallback(() => setRequestNumber((number) => number + 1), []);
 
@@ -280,7 +300,12 @@ export default function Catalogue({ staff = false, student = false, libraryName 
   }, [refresh]);
 
   useEffect(() => {
-    const onKey = (event) => { if (event.key === 'Escape') setSelectedBook(null); };
+    const onKey = (event) => {
+      if (event.key === 'Escape') {
+        setSelectedBook(null);
+        setSelectedShelf(null);
+      }
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, []);
@@ -307,6 +332,9 @@ export default function Catalogue({ staff = false, student = false, libraryName 
         setOffline(false);
         window.ReactPortal.syncOfflineCatalogue().then((meta) => {
           if (active) setCatalogueStatus(`Offline search is ready · Last synced ${meta.syncedAt ? new Date(meta.syncedAt).toLocaleString() : 'just now'}`);
+          return window.ReactPortal.getOfflineCatalogue();
+        }).then((cached) => {
+          if (active) setAllBooks(cached.books);
         }).catch((syncError) => {
           if (active) setCatalogueStatus(`Online search works, but the offline catalogue could not update: ${syncError.message}`);
         });
@@ -324,6 +352,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
             ? { results: [...cached.books].sort((a, b) => b.id - a.id).slice(0, 8) } : null;
           setData(result);
           setFresh(arrivals);
+          setAllBooks(cached.books);
           setOffline(true);
           setCatalogueStatus(`Offline catalogue · Last synced ${cached.syncedAt ? new Date(cached.syncedAt).toLocaleString() : 'unknown'}. Availability may have changed.`);
         } catch (offlineError) {
@@ -337,16 +366,39 @@ export default function Catalogue({ staff = false, student = false, libraryName 
     return () => { active = false; };
   }, [query, requestNumber]);
 
-  async function openBook(id) {
+  async function changeBrowseTab(tab) {
+    setBrowseTab(tab);
+    setBrowseError('');
+    if (tab === 'books') return;
+    setBrowseLoading(true);
+    try {
+      if (navigator.onLine) await window.ReactPortal.syncOfflineCatalogue(true);
+      const cached = await window.ReactPortal.getOfflineCatalogue();
+      if (!cached.books.length) throw new Error('No catalogue records are available yet. Connect to the library once to load the catalogue.');
+      setAllBooks(cached.books);
+    } catch (browseLoadError) {
+      setBrowseError(browseLoadError.message);
+    } finally {
+      setBrowseLoading(false);
+    }
+  }
+
+  async function openBook(bookRef) {
     try {
       let book;
-      let isOffline = false;
+      let isOffline = offline;
+      if (isOffline) {
+        book = { ...bookRef, items: bookRef.items || [], searchAliases: bookRef.searchAliases || [], holds: 0 };
+        setSelectedBook({ ...book, offline: true });
+        return;
+      }
       try {
-        book = await api('/opac/biblio/' + id);
+        book = await api('/opac/biblio/' + bookRef.id);
       } catch (detailError) {
-        if (navigator.onLine !== false && !(detailError instanceof TypeError)) throw detailError;
+        if (navigator.onLine !== false && !(detailError instanceof TypeError) && detailError.status !== 404) throw detailError;
         const cached = await window.ReactPortal.getOfflineCatalogue();
-        book = cached.books.find((item) => String(item.id) === String(id));
+        book = cached.books.find((item) => String(item.id) === String(bookRef.id)
+          && item.title === bookRef.title && item.author === bookRef.author);
         if (!book) throw new Error('This book is not in the saved offline catalogue.');
         isOffline = true;
         book = { ...book, items: book.items || [], searchAliases: book.searchAliases || [], holds: 0 };
@@ -386,6 +438,15 @@ export default function Catalogue({ staff = false, student = false, libraryName 
   }
 
   const pages = data ? Math.ceil(data.total / data.per) : 0;
+  const cachedById = new Map(allBooks.map((book) => [String(book.id), book]));
+  const withCopies = (book) => ({ ...book, items: (cachedById.get(String(book.id)) || book).items || [] });
+  const classes = [...new Set(allBooks.flatMap((book) => book.subjects || []).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const shelfCounts = Array.from({ length: 65 }, (_, index) => allBooks.reduce((count, book) =>
+    count + (book.items || []).filter((item) => shelfIndex(item.shelfNumber, item.bookNumber) === index + 1).length, 0));
+  const shelfBooks = selectedShelf === null ? [] : allBooks.map((book) => ({
+    ...book, items: (book.items || []).filter((item) => shelfIndex(item.shelfNumber, item.bookNumber) === selectedShelf),
+  })).filter((book) => book.items.length);
+  const classBooks = selectedClass === 'All books' ? allBooks : allBooks.filter((book) => (book.subjects || []).includes(selectedClass));
 
   return (
     <>
@@ -393,26 +454,35 @@ export default function Catalogue({ staff = false, student = false, libraryName 
         <div><h1>Catalogue</h1><p>Search {libraryName} by title, author, subject, ISBN or call number.</p></div>
         {staff && <button className="btn" data-act="new-title">+ Add a book</button>}
       </div>
-      <form className="searchbar" role="search" onSubmit={(event) => { event.preventDefault(); updateQuery({ q: input.trim(), field: fieldInput }); }}>
+      <form className="searchbar catalogue-searchbar" role="search" onSubmit={(event) => { event.preventDefault(); updateQuery({ q: input.trim(), field: fieldInput }); }}>
         <input type="search" placeholder="Search in any script or transliteration" value={input} onChange={(event) => setInput(event.target.value)} aria-label="Search the catalogue" autoComplete="off" />
         <select name="field" aria-label="Search in" value={fieldInput} onChange={(event) => setFieldInput(event.target.value)}>
           {fields.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
         <button className="btn" type="submit">{icon('search')} Search</button>
       </form>
+      <div className="tabs catalogue-tabs" role="tablist" aria-label="Catalogue views">
+        {[
+          ['books', 'Books'],
+          ['shelves', 'Shelf Plan'],
+          ['classes', 'Classes'],
+        ].map(([tab, label]) => (
+          <button key={tab} type="button" role="tab" aria-selected={browseTab === tab} onClick={() => changeBrowseTab(tab)}>{label}</button>
+        ))}
+      </div>
       <div className="hint" role="status" style={{ marginTop: '.7rem' }}>
         {catalogueStatus}
         {!offline && catalogueStatus && <button className="btn ghost small" onClick={syncNow}>Update now</button>}
       </div>
-      {data && <CatalogueFilters data={data} query={query} update={updateQuery} />}
-      <div>
+      {browseTab === 'books' && data && <CatalogueFilters data={data} query={query} update={updateQuery} />}
+      {browseTab === 'books' && <div>
         {loading && <div className="empty">Loading…</div>}
         {error && <div className="error" style={{ marginTop: '1rem' }} role="alert">{error}</div>}
         {!loading && !error && data && (
           <>
-            {fresh && <><h2 style={{ margin: '1.6rem 0 0', fontSize: '1.3rem' }}>New arrivals</h2><BookGrid books={fresh.results} onOpen={openBook} /><h2 style={{ margin: '2rem 0 0', fontSize: '1.3rem' }}>All books</h2></>}
+            {fresh && <><h2 style={{ margin: '1.6rem 0 0', fontSize: '1.3rem' }}>New arrivals</h2><BookGrid books={fresh.results.map(withCopies)} onOpen={openBook} /><h2 style={{ margin: '2rem 0 0', fontSize: '1.3rem' }}>All books</h2></>}
             {!fresh && <p className="muted" style={{ marginTop: '1.2rem' }}><b>{data.total}</b> {data.total === 1 ? 'result' : 'results'}{offline ? ' · saved catalogue' : ''}</p>}
-            {data.results.length ? <BookGrid books={data.results} onOpen={openBook} /> : <div className="empty"><p>Nothing matched. Try fewer words or clear the filters.</p></div>}
+            {data.results.length ? <BookGrid books={data.results.map(withCopies)} onOpen={openBook} /> : <div className="empty"><p>Nothing matched. Try fewer words or clear the filters.</p></div>}
             {pages > 1 && <div className="pager">
               <button className="btn ghost small" disabled={query.page <= 1} onClick={() => setQuery((current) => ({ ...current, page: current.page - 1 }))}>Previous</button>
               <span className="muted">Page {data.page} of {pages}</span>
@@ -420,7 +490,39 @@ export default function Catalogue({ staff = false, student = false, libraryName 
             </div>}
           </>
         )}
-      </div>
+      </div>}
+      {browseTab !== 'books' && browseLoading && <div className="empty">Loading catalogue…</div>}
+      {browseTab !== 'books' && browseError && <div className="error" role="alert">{browseError}</div>}
+      {browseTab === 'shelves' && !browseLoading && !browseError && <>
+        <p className="muted" style={{ marginTop: '1rem' }}>Select one of the 65 shelves to see the books assigned to it.</p>
+        <div className="shelf-plan">{shelfCounts.map((count, index) => (
+          <button className="shelf-tile" type="button" key={index + 1} aria-pressed={selectedShelf === index + 1} onClick={() => setSelectedShelf(index + 1)}>
+            <b>Shelf {index + 1}</b><span>{count} {count === 1 ? 'copy' : 'copies'}</span>
+          </button>
+        ))}</div>
+      </>}
+      {browseTab === 'classes' && !browseLoading && !browseError && <>
+        <p className="muted" style={{ marginTop: '1rem' }}>Browse all books or select a subject/category.</p>
+        <div className="filters classes-list">
+          {['All books', ...classes].map((category) => (
+            <button type="button" className="chip" key={category} aria-pressed={selectedClass === category} onClick={() => setSelectedClass(category)}>
+              {category} <small>{category === 'All books' ? allBooks.length : allBooks.filter((book) => (book.subjects || []).includes(category)).length}</small>
+            </button>
+          ))}
+        </div>
+        {classBooks.length ? <BookGrid books={classBooks} onOpen={openBook} /> : <p className="empty">No books are assigned to this category yet.</p>}
+      </>}
+      {selectedShelf !== null && (
+        <div className="scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedShelf(null); }}>
+          <div className="modal shelf-modal" role="dialog" aria-modal="true" aria-labelledby="shelf-title" tabIndex="-1">
+            <button className="modal-x" onClick={() => setSelectedShelf(null)} aria-label="Close">×</button>
+            <h2 id="shelf-title">Shelf {selectedShelf}</h2>
+            {shelfBooks.length
+              ? <BookGrid className="shelf-books" books={shelfBooks} onOpen={(book) => { setSelectedShelf(null); openBook(book); }} />
+              : <p className="empty">No books are assigned to Shelf {selectedShelf} yet.</p>}
+          </div>
+        </div>
+      )}
       {selectedBook && <BookDetails book={selectedBook} staff={staff} student={student} offline={selectedBook.offline} onClose={() => setSelectedBook(null)} onRefresh={refreshBook} />}
     </>
   );

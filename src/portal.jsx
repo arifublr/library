@@ -30,7 +30,7 @@ window.ReactPortal = {
   },
 };
 
-import(/* @vite-ignore */ '/js/app.js?v=10').catch((error) => {
+import(/* @vite-ignore */ '/js/app.js?v=21').catch((error) => {
   console.error('Could not load the existing portal workflows:', error);
   if (!signInRoot) signInRoot = createRoot(rootElement);
   signInRoot.render(<p className="error" role="alert">The library portal could not be loaded. Refresh the page or contact the librarian.</p>);

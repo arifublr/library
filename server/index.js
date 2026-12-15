@@ -39,12 +39,23 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Slow down a little.' } }));
 app.use('/api', (req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 app.use(cookieParser());
 app.use('/api/admin/import', express.json({ limit: '6mb' }));
 app.use('/api', express.json({ limit: '100kb' }));
-app.use('/api', A.loadSession, A.csrfGuard);
+app.use('/api', A.loadSession);
+app.use('/api/opac', rateLimit({
+  windowMs: 60 * 1000, limit: 5000, standardHeaders: true, legacyHeaders: false,
+  skip: (req) => Boolean(req.user),
+  message: { error: 'Too many catalogue requests. Please try again shortly.' },
+}));
+app.use('/api', rateLimit({
+  windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false,
+  skip: (req) => Boolean(req.user) || req.originalUrl.startsWith('/api/auth/')
+    || (req.method === 'GET' && req.originalUrl.startsWith('/api/opac/')),
+  message: { error: 'Too many requests. Slow down a little.' },
+}));
+app.use('/api', A.csrfGuard);
 
 app.get('/api/public/stats', wrap(async (req, res) => {
   const s = settings.get();

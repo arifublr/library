@@ -67,15 +67,11 @@ r.get('/patrons/:id', wrap(async (req, res) => {
 
 r.post('/patrons', wrap(async (req, res) => {
   const name = str(req.body.name, { max: 80, min: 2, name: 'Name' });
-  let card = str(req.body.cardNumber, { max: 20 });
-  if (!card) {
-    do { card = 'S' + new Date().getFullYear() + String(crypto.randomInt(0, 10000)).padStart(4, '0'); }
-    while (await nosql.users.findOneAsync({ cardNumber: card }));
-  }
-  const username = (str(req.body.username, { max: 40 }) || card).toLowerCase();
+  const card = str(req.body.admissionNumber || req.body.cardNumber, { max: 20, min: 1, name: 'Admission number' });
+  const username = str(req.body.username, { max: 40, min: 3, name: 'Username' }).toLowerCase();
   if (!/^[a-z0-9._-]{3,40}$/.test(username)) throw bad('Username may use letters, numbers, dot, dash and underscore (3 to 40)');
-  if (await nosql.users.findOneAsync({ $or: [{ username }, { cardNumber: card }] })) throw new HttpError(409, 'That username or card number is already in use');
-  const batch = str(req.body.batch, { max: 40 }) || str(req.body.className, { max: 40 });
+  if (await nosql.users.findOneAsync({ $or: [{ username }, { cardNumber: card }] })) throw new HttpError(409, 'That username or admission number is already in use');
+  const batch = str(req.body.batch || req.body.className, { max: 40, min: 1, name: 'Batch' });
   const temp = crypto.randomBytes(6).toString('base64url') + crypto.randomInt(10, 99);
   const doc = await nosql.users.insertAsync({
     role: 'student', name, username, cardNumber: card, email: str(req.body.email, { max: 120 }),
@@ -89,7 +85,7 @@ r.post('/patrons', wrap(async (req, res) => {
 /* ----- circulation ----- */
 r.post('/checkout', wrap(async (req, res) => {
   const out = await circ.checkout({
-    staff: req.user, cardNumber: str(req.body.cardNumber, { max: 30, min: 1, name: 'Card number' }),
+    staff: req.user, cardNumber: str(req.body.cardNumber, { max: 30, min: 1, name: 'Admission number' }),
     barcode: str(req.body.barcode, { max: 40, min: 1, name: 'Item barcode' }), override: req.body.override === true,
   });
   await A.audit(req, 'checkout', { loanId: out.loanId, override: !!req.body.override });
@@ -150,17 +146,21 @@ r.post('/biblio', wrap(async (req, res) => {
     author: str(req.body.author, { max: 150 }), isbn: str(req.body.isbn, { max: 20 }).replace(/[^0-9Xx-]/g, ''),
     publisher: str(req.body.publisher, { max: 100 }), year: req.body.year ? int(req.body.year, { min: 1000, max: 2100, name: 'Year' }) : null,
     language: str(req.body.language, { max: 40 }) || 'English',
+    classification: str(req.body.classification, { max: 100 }),
     subjects: str(req.body.subjects, { max: 200 }).split(/[|;,]/).map((x) => x.trim()).filter(Boolean).join('|'),
     searchAliases: str(req.body.searchAliases, { max: 1000 }).split(/[|;]/).map((x) => x.trim()).filter(Boolean).join('|'),
     callNumber: str(req.body.callNumber, { max: 40 }), description: str(req.body.description, { max: 1500 }),
   };
+  const bookNumber = str(req.body.bookNumber, { max: 40 });
   const copies = int(req.body.copies, { min: 1, max: 20, def: 1, name: 'Copies' });
-  const info = await sql.prepare(`INSERT INTO biblio (title,author,isbn,publisher,year,language,subjects,search_aliases,call_number,description) VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(title, b.author, b.isbn, b.publisher, b.year, b.language, b.subjects, b.searchAliases, b.callNumber, b.description);
+  const barcode = str(req.body.barcode, { max: 40 });
+  if (barcode && await sql.prepare('SELECT 1 FROM items WHERE barcode=?').get(barcode)) throw new HttpError(409, 'That barcode is already in use');
+  const info = await sql.prepare(`INSERT INTO biblio (title,author,isbn,publisher,year,language,classification,subjects,search_aliases,call_number,description) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(title, b.author, b.isbn, b.publisher, b.year, b.language, b.classification, b.subjects, b.searchAliases, b.callNumber, b.description);
   const barcodes = [];
   for (let i = 0; i < copies; i++) {
-    barcodes.push(await addItem(info.lastInsertRowid, str(req.body.location, { max: 60 }) || 'Main Shelves', undefined,
-      str(req.body.shelfNumber, { max: 40 })));
+    barcodes.push(await addItem(info.lastInsertRowid, str(req.body.location, { max: 60 }) || 'Main Shelves', i === 0 ? barcode || undefined : undefined,
+      str(req.body.shelfNumber, { max: 40 }), i === 0 ? bookNumber : ''));
   }
   await A.audit(req, 'biblio.create', { id: info.lastInsertRowid, title });
   res.json({ id: info.lastInsertRowid, barcodes });
@@ -170,9 +170,11 @@ async function nextBarcode() {
   const row = await sql.prepare(`SELECT MAX(CAST(substr(barcode,2) AS INTEGER)) m FROM items WHERE barcode LIKE 'B%'`).get();
   return 'B' + String((row?.m || 0) + 1).padStart(6, '0');
 }
-async function addItem(biblioId, location, barcode, shelfNumber = '') {
+async function addItem(biblioId, location, barcode, shelfNumber = '', bookNumber = '') {
   const code = barcode || (await nextBarcode());
-  await sql.prepare(`INSERT INTO items (biblio_id,barcode,location,shelf_number) VALUES (?,?,?,?)`).run(biblioId, code, location, shelfNumber);
+  const mappedShelf = settings.shelfForBookNumber(bookNumber);
+  const assignedShelf = mappedShelf === null ? shelfNumber : String(mappedShelf);
+  await sql.prepare(`INSERT INTO items (biblio_id,barcode,book_number,location,shelf_number) VALUES (?,?,?,?,?)`).run(biblioId, code, bookNumber, location, assignedShelf);
   return code;
 }
 r.post('/items', wrap(async (req, res) => {
@@ -181,7 +183,7 @@ r.post('/items', wrap(async (req, res) => {
   const bc = str(req.body.barcode, { max: 40 });
   if (bc && (await sql.prepare('SELECT 1 FROM items WHERE barcode=?').get(bc))) throw new HttpError(409, 'That barcode already exists');
   const code = await addItem(biblioId, str(req.body.location, { max: 60 }) || 'Main Shelves', bc,
-    str(req.body.shelfNumber, { max: 40 }));
+    str(req.body.shelfNumber, { max: 40 }), str(req.body.bookNumber, { max: 40 }));
   await A.audit(req, 'item.create', { barcode: code });
   res.json({ barcode: code });
 }));
@@ -189,10 +191,15 @@ r.post('/items', wrap(async (req, res) => {
 r.patch('/items/:barcode', wrap(async (req, res) => {
   const hasStatus = 'status' in req.body;
   const hasShelfNumber = 'shelfNumber' in req.body;
-  if (!hasStatus && !hasShelfNumber) throw bad('Nothing to update');
+  const hasBookNumber = 'bookNumber' in req.body;
+  if (!hasStatus && !hasShelfNumber && !hasBookNumber) throw bad('Nothing to update');
   const status = hasStatus ? str(req.body.status, { max: 20 }) : null;
   if (hasStatus && !['available', 'lost', 'withdrawn', 'repair'].includes(status)) throw bad('Status must be available, lost, withdrawn or repair');
-  const shelfNumber = hasShelfNumber ? str(req.body.shelfNumber, { max: 40 }) : null;
+  const bookNumber = hasBookNumber ? str(req.body.bookNumber, { max: 40 }) : null;
+  const mappedShelf = hasBookNumber ? settings.shelfForBookNumber(bookNumber) : null;
+  const shelfNumber = mappedShelf !== null ? String(mappedShelf)
+    : hasShelfNumber ? str(req.body.shelfNumber, { max: 40 }) : null;
+  const updateShelf = hasShelfNumber || mappedShelf !== null;
   const it = await sql.prepare(`SELECT i.*, b.title FROM items i JOIN biblio b ON b.id=i.biblio_id WHERE i.barcode=?`).get(req.params.barcode);
   if (!it) throw new HttpError(404, 'Item not found');
   const loan = await sql.prepare(`SELECT * FROM loans WHERE item_id=? AND returned_at IS NULL`).get(it.id);
@@ -210,11 +217,14 @@ r.patch('/items/:barcode', wrap(async (req, res) => {
     await sql.prepare(`UPDATE items SET status=? WHERE id=?`).run(status, it.id);
     if (status === 'available') await circ.promoteNextHold(it.biblio_id);
   }
-  if (hasShelfNumber) await sql.prepare('UPDATE items SET shelf_number=? WHERE id=?').run(shelfNumber, it.id);
-  await A.audit(req, hasStatus ? 'item.status' : 'item.shelf_number', {
-    barcode: it.barcode, ...(hasStatus ? { status } : {}), ...(hasShelfNumber ? { shelfNumber } : {}),
+  if (updateShelf) await sql.prepare('UPDATE items SET shelf_number=? WHERE id=?').run(shelfNumber, it.id);
+  if (hasBookNumber) await sql.prepare('UPDATE items SET book_number=? WHERE id=?').run(bookNumber, it.id);
+  const action = hasStatus ? 'item.status' : updateShelf ? 'item.shelf_number' : 'item.book_number';
+  await A.audit(req, action, {
+    barcode: it.barcode, ...(hasStatus ? { status } : {}), ...(updateShelf ? { shelfNumber } : {}),
+    ...(hasBookNumber ? { bookNumber } : {}),
   });
-  res.json({ ok: true, ...(hasStatus ? { status } : {}), ...(hasShelfNumber ? { shelfNumber } : {}) });
+  res.json({ ok: true, ...(hasStatus ? { status } : {}), ...(updateShelf ? { shelfNumber } : {}), ...(hasBookNumber ? { bookNumber } : {}) });
 }));
 
 module.exports = r;
