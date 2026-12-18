@@ -8,6 +8,7 @@ const A = require('../auth');
 const csv = require('../csv');
 const staff = require('./staff');
 const { wrap, str, int, HttpError, bad } = require('../util');
+const archiveStudentAccounts = require('../archive-students');
 
 const r = express.Router();
 r.use(A.requireRole('admin'));
@@ -306,6 +307,17 @@ r.post('/users', wrap(async (req, res) => {
   await A.audit(req, 'user.create', { username, role });
   res.json({ user: A.publicUser(u), tempPassword: temp });
 }));
+r.post('/users/archive', wrap(async (req, res) => {
+  const ids = req.body && req.body.ids;
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > 200
+    || ids.some((id) => typeof id !== 'string' || !id || id.length > 100)
+    || new Set(ids).size !== ids.length) {
+    throw bad('Select between 1 and 200 unique student accounts to archive');
+  }
+  const result = await archiveStudentAccounts(ids, nosql);
+  await A.audit(req, 'students.archive', result);
+  res.json(result);
+}));
 r.patch('/users/:id', wrap(async (req, res) => {
   const u = await nosql.users.findOneAsync({ _id: req.params.id });
   if (!u) throw new HttpError(404, 'Account not found');
@@ -313,6 +325,7 @@ r.patch('/users/:id', wrap(async (req, res) => {
   if ('active' in req.body) {
     if (u._id === req.user._id && req.body.active === false) throw new HttpError(409, 'You cannot deactivate your own account');
     set.active = req.body.active === true;
+    if (u.role === 'student' && set.active) set.archivedAt = null;
   }
   if ('role' in req.body) {
     if (u._id === req.user._id) throw new HttpError(409, 'You cannot change your own role');

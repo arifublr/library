@@ -21,6 +21,8 @@ Without the seed, the first start creates an `admin` account and prints a one-ti
 
 Demo sign-ins after seeding: `admin`, `librarian`, `student` (admission number S20260001), all with `Library@2026`.
 
+Admins can archive one or multiple student accounts from **Accounts → Students**. Archiving disables sign-in and revokes sessions while preserving the student record and circulation history; archived accounts can be restored.
+
 ## Student desktop app and offline access
 
 On Windows, build the double-click installer from the project folder:
@@ -41,6 +43,19 @@ For local development only, set `DIALIBRARY_URL` to an HTTPS website before runn
 Students must sign in online once and open the catalogue to cache it. On a later network outage, the app can restore that previously signed-in student and provide offline catalogue search and a locally saved reading list. Offline reading-list edits sync after the student reconnects and has a valid online session. If offline removals or ordering conflict with a changed online list, the app pauses the sync and asks the student to keep the device's choices or use the online list. Catalogue availability may be stale while offline.
 
 Offline access is limited to the catalogue and saved list; loans, fines, holds, renewals, password changes, and staff/admin actions still require the online service. The student identity is stored using Electron's OS-backed secure storage; catalogue and reading-list data use the desktop app's private browser storage. No password or server session token is cached. Signing out clears offline sign-in; protect the operating-system account on a shared workstation.
+
+## Clearing demo data
+
+The one-time maintenance command does not require signing into the web admin page, but it does require access to the database environment. It preserves the named admin account and library settings, and clears books/copies, loans, other accounts, sessions, holds, fines, shelves and audit entries. All sessions are cleared, so the retained admin must sign in again.
+
+Run a dry run first, then execute only if the counts are expected:
+
+```powershell
+npm run clear-demo-data -- --target=local --keep-admin=admin --dry-run
+npm run clear-demo-data -- --target=local --keep-admin=admin --confirm-clear-demo-data
+```
+
+For the hosted database, run the same commands with `--target=hosted` in an environment that has the hosted PostgreSQL and MongoDB variables configured. The command refuses to proceed if the `admin` account is missing or the hosted catalogue tables are absent. Do not expose this command as a public website button or share database credentials.
 
 ## Two databases
 

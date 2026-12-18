@@ -907,11 +907,18 @@ function downloadBlob(name, text, type = 'text/csv') { const a = document.create
 /* ---------- admin: accounts + audit ---------- */
 VIEWS.users = async () => {
   const role = S.tmp.userRole || 'staff';
-  view(h`<div class="page-head"><div><h1>Accounts</h1><p>Manage accounts, reset passwords and switch accounts off.</p></div><div class="row">${!isStandalone() ? h`<button class="btn soft" data-act="install-app">${ico('install')} Install app</button>` : ''}<div class="tabs">${[['staff', 'Staff'], ['student', 'Students']].map(([k, l]) => h`<button data-act="user-role" data-v="${k}" aria-selected="${role === k}">${l}</button>`)}</div><button class="btn" data-act="${role === 'student' ? 'new-patron' : 'new-staff'}">${ico('plus')} ${role === 'student' ? 'Add student' : 'Add staff'}</button></div></div><div class="card" id="userbox">Loading…</div>`);
+  view(h`<div class="page-head"><div><h1>Accounts</h1><p>Manage accounts, reset passwords and switch accounts off.</p>${role === 'student' ? h`<p class="hint">Archiving blocks sign-in but keeps the student record and circulation history.</p>` : ''}</div><div class="row">${!isStandalone() ? h`<button class="btn soft" data-act="install-app">${ico('install')} Install app</button>` : ''}<div class="tabs">${[['staff', 'Staff'], ['student', 'Students']].map(([k, l]) => h`<button data-act="user-role" data-v="${k}" aria-selected="${role === k}">${l}</button>`)}</div><button class="btn" data-act="${role === 'student' ? 'new-patron' : 'new-staff'}">${ico('plus')} ${role === 'student' ? 'Add student' : 'Add staff'}</button></div></div><div class="card" id="userbox">Loading…</div>`);
   try {
     const { users } = await api('/admin/users' + (role === 'student' ? '?role=student' : ''));
-    $('#userbox').innerHTML = (users.length ? h`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Passkeys</th><th>Last sign-in</th><th></th></tr></thead><tbody>${users.map((u) => h`<tr><td class="cell-title"><b>${u.name}</b><span>${role === 'student' ? `Batch: ${u.className || 'not set'}` : u.email || ''}</span></td><td>${u.username}</td><td><span class="pill">${u.role}</span> ${u.active ? '' : h`<span class="pill bad">off</span>`}</td><td class="num">${u.passkeys}</td><td class="small muted">${u.lastLogin ? fmtTime(u.lastLogin) : 'never'}</td>
-      <td class="r"><div class="row" style="justify-content:flex-end;gap:.3rem">${u.id === S.me.id ? h`<span class="muted small">You</span>` : h`<button class="btn small soft" data-act="reset-pw" data-id="${u.id}">Reset password</button>${u.passkeys ? h`<button class="btn small ghost" data-act="clear-keys" data-id="${u.id}">Clear passkeys</button>` : ''}<button class="btn small ghost" data-act="toggle-user" data-id="${u.id}" data-on="${u.active}">${u.active ? 'Deactivate' : 'Activate'}</button>`}</div></td></tr>`)}</tbody></table></div>` : emptyState('No accounts.')).s;
+    const activeStudentIds = role === 'student' ? users.filter((u) => u.active).map((u) => u.id) : [];
+    S.tmp.currentStudentIds = activeStudentIds;
+    const activeIds = new Set(activeStudentIds);
+    S.tmp.selectedStudentIds = (S.tmp.selectedStudentIds || []).filter((id) => activeIds.has(id));
+    const selectedIds = new Set(S.tmp.selectedStudentIds);
+    const allSelected = activeStudentIds.length > 0 && activeStudentIds.every((id) => selectedIds.has(id));
+    const selectedCount = selectedIds.size;
+    $('#userbox').innerHTML = (users.length ? h`${role === 'student' && selectedCount ? h`<div class="row between" data-student-bulk-actions style="padding:.8rem 1rem"><span class="selection-count">${selectedCount} selected</span><button class="btn danger small" data-act="archive-selected-students">Archive selected</button></div>` : ''}<div class="table-wrap"><table><thead><tr>${role === 'student' ? h`<th><input type="checkbox" data-student-selection="all" aria-label="Select all active students" ${allSelected ? 'checked' : ''}></th>` : ''}<th>Name</th><th>Username</th><th>Role</th><th>Passkeys</th><th>Last sign-in</th><th></th></tr></thead><tbody>${users.map((u) => h`<tr>${role === 'student' ? h`<td><input type="checkbox" data-student-selection="one" data-student-id="${u.id}" aria-label="Select ${u.name}" ${u.active ? '' : 'disabled'} ${selectedIds.has(u.id) ? 'checked' : ''}></td>` : ''}<td class="cell-title"><b>${u.name}</b><span>${role === 'student' ? `Batch: ${u.className || 'not set'}` : u.email || ''}</span></td><td>${u.username}</td><td><span class="pill">${u.role}</span> ${u.active ? '' : h`<span class="pill bad">${role === 'student' ? 'archived' : 'off'}</span>`}</td><td class="num">${u.passkeys}</td><td class="small muted">${u.lastLogin ? fmtTime(u.lastLogin) : 'never'}</td>
+      <td class="r"><div class="row" style="justify-content:flex-end;gap:.3rem">${u.id === S.me.id ? h`<span class="muted small">You</span>` : h`<button class="btn small soft" data-act="reset-pw" data-id="${u.id}">Reset password</button>${u.passkeys ? h`<button class="btn small ghost" data-act="clear-keys" data-id="${u.id}">Clear passkeys</button>` : ''}${role === 'student' && u.active ? h`<button class="btn small danger" data-act="archive-student" data-id="${u.id}" data-name="${u.name}">Archive</button>` : h`<button class="btn small ghost" data-act="toggle-user" data-id="${u.id}" data-on="${u.active}">${u.active ? 'Deactivate' : role === 'student' ? 'Restore' : 'Activate'}</button>`}`}</div></td></tr>`)}</tbody></table></div>` : emptyState('No accounts.')).s;
   } catch (e) { $('#userbox').innerHTML = h`<div class="error">${e.message}</div>`.s; }
 };
 VIEWS.audit = async () => {
@@ -1157,11 +1164,31 @@ const ACTIONS = {
   'pay-fine': async (el) => { try { await api(`/staff/fines/${el.dataset.id}/pay`, { method: 'POST', body: {} }); toast('Marked as paid', 'ok'); render(); } catch (e) { toast(e.message, 'err'); } },
   'waive-fine': (el) => openModal(h`<h2>Waive this fine</h2><form class="stack" id="waive" data-id="${el.dataset.id}" style="margin-top:1rem"><label class="field">Reason<input type="text" name="note" required minlength="3" maxlength="120" placeholder="e.g. medical leave"></label><div id="m-err" class="error hidden"></div><button class="btn" type="submit">Waive fine</button></form>`),
   'loan-mode': (el) => { S.tmp.loanMode = el.dataset.v; VIEWS.loans(); },
-  'user-role': (el) => { S.tmp.userRole = el.dataset.v; VIEWS.users(); },
+  'user-role': (el) => { S.tmp.userRole = el.dataset.v; S.tmp.selectedStudentIds = []; VIEWS.users(); },
   'desk-for': (el) => { S.tmp.prefillCard = el.dataset.card; },
   'reset-pw': async (el) => { try { const r = await api('/admin/users/' + el.dataset.id, { method: 'PATCH', body: { resetPassword: true } }); secretModal('New temporary password', 'Give this to the account owner:', r.tempPassword); } catch (e) { toast(e.message, 'err'); } },
   'clear-keys': async (el) => { try { await api('/admin/users/' + el.dataset.id, { method: 'PATCH', body: { clearPasskeys: true } }); toast('Passkeys cleared', 'ok'); VIEWS.users(); } catch (e) { toast(e.message, 'err'); } },
   'toggle-user': async (el) => { try { await api('/admin/users/' + el.dataset.id, { method: 'PATCH', body: { active: el.dataset.on !== 'true' } }); toast('Account updated', 'ok'); VIEWS.users(); } catch (e) { toast(e.message, 'err'); } },
+  'archive-student': async (el) => {
+    if (!window.confirm(`Archive ${el.dataset.name}? They will no longer be able to sign in, but their history will be kept.`)) return;
+    try {
+      const result = await api('/admin/users/archive', { method: 'POST', body: { ids: [el.dataset.id] } });
+      S.tmp.selectedStudentIds = [];
+      toast(result.archived ? 'Student archived; history preserved' : 'Student was already archived', 'ok');
+      VIEWS.users();
+    } catch (e) { toast(e.message, 'err'); }
+  },
+  'archive-selected-students': async () => {
+    const ids = S.tmp.selectedStudentIds || [];
+    if (!ids.length || !window.confirm(`Archive ${ids.length} selected student${ids.length === 1 ? '' : 's'}? Their sign-in will be disabled, but their history will be kept.`)) return;
+    try {
+      const result = await api('/admin/users/archive', { method: 'POST', body: { ids } });
+      S.tmp.selectedStudentIds = [];
+      const skipped = result.skipped ? `; ${result.skipped} already archived or unavailable` : '';
+      toast(`${result.archived} student${result.archived === 1 ? '' : 's'} archived; history preserved${skipped}`, 'ok');
+      VIEWS.users();
+    } catch (e) { toast(e.message, 'err'); }
+  },
   'del-key': async (el) => { try { await api('/auth/passkeys/' + encodeURIComponent(el.dataset.id), { method: 'DELETE' }); toast('Passkey removed', 'ok'); loadPasskeys(); } catch (e) { toast(e.message, 'err'); } },
   'add-key': addPasskey,
   template: (el) => downloadBlob(el.dataset.v + '-template.csv', TEMPLATES[el.dataset.v]),
@@ -1174,6 +1201,35 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeMobileMenu(); } });
 document.addEventListener('change', async (e) => {
   const t = e.target;
+  if (t.dataset && t.dataset.studentSelection) {
+    const selected = new Set(S.tmp.selectedStudentIds || []);
+    if (t.dataset.studentSelection === 'all') {
+      for (const id of S.tmp.currentStudentIds || []) {
+        if (t.checked) selected.add(id);
+        else selected.delete(id);
+      }
+    } else if (t.checked) selected.add(t.dataset.studentId);
+    else selected.delete(t.dataset.studentId);
+    S.tmp.selectedStudentIds = [...selected];
+    const box = $('#userbox');
+    if (!box) return;
+    box.querySelectorAll('[data-student-selection="one"]').forEach((input) => {
+      input.checked = selected.has(input.dataset.studentId);
+    });
+    const selectAll = box.querySelector('[data-student-selection="all"]');
+    if (selectAll) {
+      const currentIds = S.tmp.currentStudentIds || [];
+      selectAll.checked = currentIds.length > 0 && currentIds.every((id) => selected.has(id));
+    }
+    let actions = box.querySelector('[data-student-bulk-actions]');
+    if (selected.size && !actions) {
+      box.insertAdjacentHTML('afterbegin', '<div class="row between" data-student-bulk-actions style="padding:.8rem 1rem"><span class="selection-count"></span><button class="btn danger small" data-act="archive-selected-students">Archive selected</button></div>');
+      actions = box.querySelector('[data-student-bulk-actions]');
+    }
+    if (actions && selected.size) actions.querySelector('.selection-count').textContent = `${selected.size} selected`;
+    if (actions && !selected.size) actions.remove();
+    return;
+  }
   if (t.dataset && t.dataset.item) { try { await api('/staff/items/' + encodeURIComponent(t.dataset.item), { method: 'PATCH', body: { status: t.value } }); toast('Copy updated', 'ok'); } catch (err) { toast(err.message, 'err'); } }
   if (t.dataset && t.dataset.bookItem) {
     try { await api('/staff/items/' + encodeURIComponent(t.dataset.bookItem), { method: 'PATCH', body: { bookNumber: t.value.trim() } }); toast('Book number saved', 'ok'); }
