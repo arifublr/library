@@ -1,6 +1,6 @@
 /* Library Portal service worker: offline app shell only. No API caching (auth is live). */
-const VERSION = 'v22';
-const SHELL = ["/css/tokens.css", "/css/app.css?v=21", "/css/site.css", "/build/portal.js?v=21", "/js/app.js?v=21", "/js/boot.js", "/js/landing.js", "/vendor/webauthn.js", "/app", "/"];
+const VERSION = 'v23';
+const SHELL = ["/css/tokens.css", "/css/app.css?v=21", "/css/site.css", "/build/portal.js?v=22", "/js/app.js?v=22", "/js/boot.js", "/js/landing.js", "/vendor/webauthn.js", "/app", "/"];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

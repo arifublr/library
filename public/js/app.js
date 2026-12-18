@@ -16,7 +16,7 @@ const h = (strs, ...vals) => new Raw(strs.reduce((out, s, i) => {
   return out + s + v;
 }, ''));
 
-const S = { me: null, csrf: null, cfg: { libraryName: 'Library', currency: '₹' }, tmp: {} };
+const S = { me: null, csrf: null, offlineAuth: false, cfg: { libraryName: 'Library', currency: '₹' }, tmp: {} };
 const money = (n) => `${S.cfg.currency || '₹'}${Number(n || 0).toLocaleString()}`;
 const fmtDate = (d) => d ? new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
 const fmtTime = (d) => d ? new Date(d).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
@@ -33,15 +33,17 @@ async function api(path, { method = 'GET', body, text } = {}) {
     if (res.status === 401 && S.me && !path.startsWith('/auth/')) { S.me = null; S.csrf = null; render(); toast('Your session ended. Please sign in again.', 'err'); }
     const error = new Error((data && data.error) || 'Something went wrong');
     error.status = res.status;
+    error.payload = data;
     throw error;
   }
   return data;
 }
 const OFFLINE_DB = 'dialibrary-opac';
-const OFFLINE_SCHEMA = 3;
+const OFFLINE_SCHEMA = 4;
 let offlineDbRequest;
 let offlineSyncPromise;
 let offlineCatalogueMemory;
+let offlineShelfSyncPromise;
 function openOfflineDb() {
   if (!('indexedDB' in window)) return Promise.reject(new Error('This browser does not support offline catalogue storage.'));
   if (!offlineDbRequest) {
@@ -51,6 +53,7 @@ function openOfflineDb() {
         const db = request.result;
         if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('students')) db.createObjectStore('students', { keyPath: 'userId' });
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => {
@@ -127,6 +130,113 @@ async function syncOfflineCatalogue(force = false) {
   try { return await offlineSyncPromise; }
   finally { offlineSyncPromise = null; }
 }
+async function getOfflineShelf(userId = S.me && S.me.id) {
+  if (!userId) throw new Error('Sign in before opening your reading list.');
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('students', 'readonly');
+    const request = tx.objectStore('students').get(userId);
+    tx.oncomplete = () => resolve(request.result || {
+      userId, baseIds: [], ids: [], syncedAt: null, conflict: null,
+    });
+    tx.onerror = () => reject(tx.error || new Error('Could not read the offline reading list.'));
+    tx.onabort = () => reject(tx.error || new Error('Could not read the offline reading list.'));
+  });
+}
+async function saveOfflineShelf(shelf) {
+  const db = await openOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('students', 'readwrite');
+    tx.objectStore('students').put(shelf);
+    tx.oncomplete = () => resolve(shelf);
+    tx.onerror = () => reject(tx.error || new Error('Could not save the offline reading list.'));
+    tx.onabort = () => reject(tx.error || new Error('Could not save the offline reading list.'));
+  });
+}
+async function setOfflineShelfBook(bookId, saved, userId = S.me && S.me.id) {
+  const shelf = await getOfflineShelf(userId);
+  const ids = shelf.ids.filter((id) => id !== bookId);
+  if (saved) {
+    if (ids.length >= 100) throw new Error('Your reading list can contain up to 100 books.');
+    ids.push(bookId);
+  }
+  shelf.ids = ids;
+  await saveOfflineShelf(shelf);
+  return ids;
+}
+async function syncOfflineShelf() {
+  if (!S.me || S.me.role !== 'student' || S.offlineAuth || !navigator.onLine) return null;
+  if (offlineShelfSyncPromise) return offlineShelfSyncPromise;
+  offlineShelfSyncPromise = (async () => {
+    const online = await api('/me/shelf');
+    const serverIds = online.ids || online.results.map((book) => book.id);
+    let shelf = await getOfflineShelf();
+    const pending = shelf.ids.join(',') !== shelf.baseIds.join(',');
+    if (!pending) {
+      shelf = { userId: S.me.id, baseIds: serverIds, ids: serverIds, syncedAt: new Date().toISOString(), conflict: null };
+      await saveOfflineShelf(shelf);
+      return shelf;
+    }
+    if (shelf.conflict) return shelf;
+    try {
+      const result = await api('/me/shelf/sync', {
+        method: 'POST',
+        body: { baseIds: shelf.baseIds, desiredIds: shelf.ids },
+      });
+      shelf = { userId: S.me.id, baseIds: result.ids, ids: result.ids, syncedAt: new Date().toISOString(), conflict: null };
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      shelf.conflict = {
+        serverIds: error.payload.ids || serverIds,
+        bookIds: error.payload.conflicts || [],
+        message: error.message,
+      };
+    }
+    await saveOfflineShelf(shelf);
+    return shelf;
+  })();
+  try { return await offlineShelfSyncPromise; }
+  finally { offlineShelfSyncPromise = null; }
+}
+async function resolveOfflineShelfConflict(keepLocal) {
+  const shelf = await getOfflineShelf();
+  if (!shelf.conflict) return shelf;
+  if (!keepLocal) {
+    shelf.baseIds = shelf.conflict.serverIds;
+    shelf.ids = shelf.conflict.serverIds;
+    shelf.conflict = null;
+    shelf.syncedAt = new Date().toISOString();
+    await saveOfflineShelf(shelf);
+    return shelf;
+  }
+  const base = new Set(shelf.baseIds);
+  const desired = new Set(shelf.ids);
+  let merged;
+  const sameMembers = shelf.baseIds.length === shelf.ids.length
+    && shelf.baseIds.every((id) => desired.has(id));
+  if (sameMembers) {
+    merged = shelf.ids.slice();
+    for (const id of shelf.conflict.serverIds) {
+      if (!base.has(id) && !merged.includes(id)) merged.push(id);
+    }
+  } else {
+    merged = shelf.conflict.serverIds.slice();
+    for (const id of new Set([...shelf.baseIds, ...shelf.ids])) {
+      if (base.has(id) === desired.has(id)) continue;
+      if (desired.has(id) && !merged.includes(id)) merged.push(id);
+      if (!desired.has(id)) {
+        const index = merged.indexOf(id);
+        if (index >= 0) merged.splice(index, 1);
+      }
+    }
+  }
+  shelf.baseIds = shelf.conflict.serverIds;
+  shelf.ids = merged;
+  shelf.conflict = null;
+  await saveOfflineShelf(shelf);
+  if (S.offlineAuth || !navigator.onLine) return shelf;
+  return syncOfflineShelf();
+}
 const normalizedSearch = (value) => String(value || '').normalize('NFKC').toLocaleLowerCase()
   .replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي');
 function searchOfflineCatalogue(catalogue) {
@@ -172,6 +282,9 @@ if (window.ReactPortal) {
   window.ReactPortal.toast = toast;
   window.ReactPortal.getOfflineCatalogue = getOfflineCatalogue;
   window.ReactPortal.syncOfflineCatalogue = syncOfflineCatalogue;
+  window.ReactPortal.getOfflineShelf = getOfflineShelf;
+  window.ReactPortal.setOfflineShelfBook = setOfflineShelfBook;
+  window.ReactPortal.syncOfflineShelf = syncOfflineShelf;
 }
 
 /* ============ icons ============ */
@@ -219,11 +332,11 @@ function render() {
   if (S.me.mustChangePassword) return renderForcedPassword();
   if (window.ReactPortal) window.ReactPortal.unmount();
   const r = route();
-  const allowed = NAV[S.me.role].map((n) => n[0]);
+  const items = S.offlineAuth ? NAV.student.filter(([key]) => ['search', 'account'].includes(key)) : NAV[S.me.role];
+  const allowed = items.map((n) => n[0]);
   const name = allowed.includes(r.name) || (r.name === 'patron' && S.me.role !== 'student') ? r.name : home();
   if (name !== r.name) { history.replaceState(null, '', '#' + name); }
   document.title = (S.cfg.libraryName || 'Library') + ' · ' + (NAV[S.me.role].find((n) => n[0] === name) || [0, 'Patron'])[1];
-  const items = NAV[S.me.role];
   const mobileItems = items.filter(([key]) => MOBILE_PRIMARY[S.me.role].includes(key));
   const groups = S.me.role === 'admin' ? { 5: 'Administration' } : {};
   $('#root').innerHTML = h`
@@ -282,11 +395,29 @@ function renderPublic() {
 }
 function authError(msg) { const e = $('#auth-err'); if (!e) return toast(msg, 'err'); e.textContent = msg; e.classList.toggle('hidden', !msg); }
 async function afterLogin(j) {
-  S.me = j.user; S.csrf = j.csrf; S.cfg = { ...S.cfg, ...j.settings };
+  S.tmp.offlineError = null;
+  S.me = j.user; S.csrf = j.csrf; S.offlineAuth = false; S.cfg = { ...S.cfg, ...j.settings };
+  if (window.offlineStudentStore) {
+    try {
+      if (S.me.role === 'student' && !S.me.mustChangePassword) await window.offlineStudentStore.write({ user: S.me, settings: j.settings });
+      else await window.offlineStudentStore.clear();
+    } catch (error) {
+      toast(`Offline sign-in could not be saved: ${error.message}`, 'err');
+    }
+  }
+  if (S.me.role === 'student') {
+    try {
+      const shelf = await syncOfflineShelf();
+      if (shelf && shelf.conflict) S.tmp.offlineError = 'Review the reading-list conflict in My library.';
+    } catch (error) {
+      S.tmp.offlineError = `Reading list sync failed: ${error.message}`;
+    }
+  }
   const want = route().name;
   if (!want || want === 'search' && S.me.role !== 'student' && false) location.hash = '#' + home();
   if (!location.hash || location.hash === '#') history.replaceState(null, '', '#' + home());
   render();
+  if (S.tmp.offlineError) toast(S.tmp.offlineError, 'err');
 }
 async function passwordLogin(form) {
   const btn = $('#go'); authError(''); setBusy(btn, true, 'Signing in…');
@@ -421,17 +552,25 @@ function renderSearchResults(d, fresh, offline) {
 }
 async function openBook(id) {
   try {
-    let b, offline = false;
-    try { b = await api('/opac/biblio/' + id); }
-    catch (e) {
-      if (navigator.onLine !== false && !(e instanceof TypeError)) throw e;
+    let b, offline = S.offlineAuth;
+    if (!offline) {
+      try { b = await api('/opac/biblio/' + id); }
+      catch (e) {
+        if (navigator.onLine !== false && !(e instanceof TypeError)) throw e;
+        offline = true;
+      }
+    }
+    if (offline) {
       const cached = await getOfflineCatalogue();
       b = cached.books.find((book) => String(book.id) === String(id));
       if (!b) throw new Error('This book is not in the saved offline catalogue.');
-      offline = true;
       b = { ...b, items: b.items || [], searchAliases: b.searchAliases || [], holds: 0 };
     }
     const staff = S.me && S.me.role !== 'student', stu = S.me && S.me.role === 'student';
+    if (stu) {
+      const shelf = await getOfflineShelf();
+      b.saved = shelf.ids.includes(Number(b.id));
+    }
     openModal(h`
       <h2>Book details</h2>
       ${offline ? h`<p class="hint">Saved catalogue record. Availability may have changed; reservations need an internet connection.</p>` : ''}
@@ -446,7 +585,7 @@ async function openBook(id) {
         ${staff && !offline && i.status !== 'checked_out' ? h`<select data-item="${i.barcode}" style="width:auto;padding:.3rem .6rem;border-radius:10px" aria-label="Change status">${['available', 'repair', 'lost', 'withdrawn'].map((s) => h`<option value="${s}" ${i.status === s ? raw('selected') : ''}>${s}</option>`)}</select>` : ''}</span></div>`)}</div>
       <div class="row" style="margin-top:1.4rem">
         ${stu && !offline ? (b.myHold ? h`<button class="btn soft" data-act="cancel-hold" data-id="${b.myHold._id}" data-bib="${b.id}">${b.myHold.status === 'waiting' ? 'Cancel pickup' : 'Cancel reservation'}</button>${b.myHold.status === 'waiting' ? h`<span class="pill ok">Ready at the desk until ${fmtDate(b.myHold.expiresAt)}</span>` : h`<span class="pill">In the queue</span>`}` : h`<button class="btn" data-act="reserve" data-id="${b.id}">${b.available > 0 ? 'Reserve for pickup' : 'Join the queue'}</button>`) : ''}
-        ${stu && !offline ? h`<button class="btn ghost" data-act="shelf" data-id="${b.id}">${b.saved ? '★ In my list' : '☆ Save to my list'}</button>` : ''}
+        ${stu ? h`<button class="btn ghost" data-act="shelf" data-id="${b.id}" data-offline="${offline}">${b.saved ? '★ In my list' : '☆ Save to my list'}</button>` : ''}
         ${staff && !offline ? h`<button class="btn soft" data-act="add-copy" data-id="${b.id}">${ico('plus')} Add a copy</button>` : ''}
         ${!S.me && !offline ? h`<a class="btn" href="/app">Sign in to reserve</a>` : ''}
       </div>`);
@@ -455,9 +594,29 @@ async function openBook(id) {
 
 /* ---------- student: my library ---------- */
 VIEWS.account = async () => {
+  if (S.offlineAuth) {
+    view(h`<div class="page-head"><div><h1>My reading list</h1><p>Hello, ${S.me.name.split(' ')[0]}. This is your saved list on this device.</p></div></div>
+      <div class="hint">Offline student access · Catalogue availability and your online account status may have changed.</div>
+      <div id="acct"><div class="empty">Loading your saved list…</div></div>`);
+    try {
+      const [shelf, catalogue] = await Promise.all([getOfflineShelf(), getOfflineCatalogue()]);
+      const books = shelf.ids.map((id) => catalogue.books.find((book) => Number(book.id) === id)).filter(Boolean);
+      $('#acct').innerHTML = h`
+        ${shelf.conflict ? h`<div class="card" role="alert" style="margin:1rem 0">
+          <h2>Reading-list changes need review</h2><p class="muted">${shelf.conflict.message || 'The online list changed while this device was offline.'}</p>
+          <p>Conflicting books: ${shelf.conflict.bookIds.map((id) => catalogue.books.find((book) => Number(book.id) === id)?.title || `Book ${id}`).join(', ') || 'The list changed during sync.'}</p>
+          <div class="row"><button class="btn" data-act="resolve-shelf" data-v="keep">Keep this device's choices</button><button class="btn ghost" data-act="resolve-shelf" data-v="online">Use the online list</button></div>
+        </div>` : ''}
+        ${books.length ? h`<div class="books" style="margin-top:1rem">${books.map((book) => h`<button class="book" data-act="open-book" data-id="${book.id}">${cover(book.title)}<div class="book-info"><h3>${book.title}</h3><span class="by">${book.author}</span><div>${availPill(book)}</div></div></button>`)}</div>` : emptyState('Save books from the catalogue to build your reading list.')}`.s;
+    } catch (error) {
+      $('#acct').innerHTML = h`<div class="error">${error.message}</div>`.s;
+    }
+    return;
+  }
   view(h`<div class="page-head"><div><h1>My library</h1><p>Hello, ${S.me.name.split(' ')[0]}. Here is everything you have borrowed.</p></div>${!isStandalone() ? h`<div class="row"><button class="btn soft" data-act="install-app">${ico('install')} Install as app</button></div>` : ''}</div><div id="acct"><div class="empty">Loading…</div></div>`);
   try {
     const d = await api('/me/summary'); S.tmp.acct = d;
+    const shelfState = await syncOfflineShelf();
     const tab = S.tmp.acctTab || 'loans';
     const overdue = d.loans.filter((l) => l.overdue).length;
     $('#acct').innerHTML = h`
@@ -467,10 +626,15 @@ VIEWS.account = async () => {
       <div class="stat ${d.unpaid ? 'alert' : ''}"><b>${money(d.unpaid)}</b><span>Unpaid fines${d.accruing ? ` · ${money(d.accruing)} building up` : ''}</span></div>
     </div>
     ${d.unpaid >= d.limits.blockAt ? h`<div class="error" style="margin-top:1rem">Your unpaid fines are ${money(d.limits.blockAt)} or more, so new loans are paused. Please pay at the desk.</div>` : ''}
+    ${shelfState && shelfState.conflict ? h`<div class="card" role="alert" style="margin-top:1rem"><b>Reading-list sync needs review.</b><div class="row" style="margin-top:.7rem"><button class="btn small" data-act="resolve-shelf" data-v="keep">Keep this device's choices</button><button class="btn small ghost" data-act="resolve-shelf" data-v="online">Use the online list</button></div></div>` : ''}
     <div class="tabs" role="tablist" style="margin:1.4rem 0 1rem">${[['loans', 'Borrowed'], ['holds', `Reserved (${d.holds.length})`], ['fines', 'Fines'], ['history', 'History'], ['shelf', 'Reading list']].map(([k, l]) => h`<button role="tab" data-act="acct-tab" data-v="${k}" aria-selected="${tab === k}">${l}</button>`)}</div>
     <div id="tabbody" class="card"></div>`.s;
     await acctTab(tab);
-  } catch (e) { $('#acct').innerHTML = h`<div class="error">${e.message}</div>`.s; }
+  } catch (e) {
+    if (S.offlineAuth) return VIEWS.account();
+    const box = $('#acct');
+    if (box) box.innerHTML = h`<div class="error">${e.message}</div>`.s;
+  }
 };
 async function acctTab(tab) {
   S.tmp.acctTab = tab; const d = S.tmp.acct, box = $('#tabbody'); if (!box) return;
@@ -480,7 +644,23 @@ async function acctTab(tab) {
   if (tab === 'holds') box.innerHTML = (d.holds.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Reserved</th><th>Status</th><th></th></tr></thead><tbody>${d.holds.map((x) => h`<tr><td class="cell-title"><b>${x.title}</b><span>${x.author}</span></td><td>${fmtDate(x.createdAt)}</td><td>${x.status === 'waiting' ? h`<span class="pill ok">Ready · collect by ${fmtDate(x.expiresAt)}</span>` : h`<span class="pill">In the queue</span>`}</td><td class="r"><button class="btn small ghost" data-act="cancel-hold" data-id="${x.id}">Cancel</button></td></tr>`)}</tbody></table></div>` : emptyState('No reservations.')).s;
   if (tab === 'fines') box.innerHTML = h`${d.accruing ? h`<div class="fine-box" style="margin-bottom:1rem"><div><span class="muted">Building up on overdue books</span><br><b>${money(d.accruing)}</b></div><p class="small muted" style="max-width:26rem">Charged when you return the books. Return or renew on time to stop it growing.</p></div>` : ''}${finesTable(d.fines, false)}`.s;
   if (tab === 'history') { box.innerHTML = '<div class="empty">Loading…</div>'; const x = await api('/me/history'); box.innerHTML = (x.loans.length ? h`<div class="table-wrap"><table><thead><tr><th>Book</th><th>Borrowed</th><th>Returned</th></tr></thead><tbody>${x.loans.map((l) => h`<tr><td class="cell-title"><b>${l.title}</b><span>${l.author}</span></td><td>${fmtDate(l.outAt)}</td><td>${fmtDate(l.returnedAt)}</td></tr>`)}</tbody></table></div>` : emptyState('Your reading history will appear here.')).s; }
-  if (tab === 'shelf') { box.innerHTML = '<div class="empty">Loading…</div>'; const x = await api('/me/shelf'); box.innerHTML = (x.results.length ? h`<div class="books" style="margin:0">${x.results.map((b) => h`<button class="book" data-act="open-book" data-id="${b.id}">${cover(b.title)}<div class="book-info"><h3>${b.title}</h3><span class="by">${b.author}</span><div>${availPill(b)}</div></div></button>`)}</div>` : emptyState('Save books from the catalogue to build your reading list.')).s; }
+  if (tab === 'shelf') {
+    box.innerHTML = '<div class="empty">Loading…</div>';
+    const [x, shelf, catalogue] = await Promise.all([api('/me/shelf'), syncOfflineShelf(), getOfflineCatalogue()]);
+    const localBooks = new Map(catalogue.books.map((book) => [Number(book.id), book]));
+    const onlineBooks = new Map(x.results.map((book) => [Number(book.id), book]));
+    const ids = shelf ? shelf.ids : x.ids || x.results.map((book) => book.id);
+    box.innerHTML = h`
+      ${shelf && shelf.conflict ? h`<div class="card" role="alert" style="margin-bottom:1rem">
+        <h2>Reading-list changes need review</h2><p class="muted">${shelf.conflict.message || 'The online list changed while this device was offline.'}</p>
+        <p>Conflicting books: ${shelf.conflict.bookIds.map((id) => localBooks.get(Number(id))?.title || onlineBooks.get(Number(id))?.title || `Book ${id}`).join(', ') || 'The list changed during sync.'}</p>
+        <div class="row"><button class="btn" data-act="resolve-shelf" data-v="keep">Keep this device's choices</button><button class="btn ghost" data-act="resolve-shelf" data-v="online">Use the online list</button></div>
+      </div>` : ''}
+      ${ids.length ? h`<div class="books" style="margin:0">${ids.map((id) => {
+        const book = onlineBooks.get(Number(id)) || localBooks.get(Number(id));
+        return book ? h`<button class="book" data-act="open-book" data-id="${id}">${cover(book.title)}<div class="book-info"><h3>${book.title}</h3><span class="by">${book.author}</span><div>${availPill(book)}</div></div></button>` : '';
+      })}</div>` : emptyState('Save books from the catalogue to build your reading list.')}`.s;
+  }
 }
 
 /* ---------- staff: dashboard ---------- */
@@ -757,7 +937,7 @@ let deferredPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredPrompt = e; });
 window.addEventListener('appinstalled', () => { deferredPrompt = null; toast('App installed. Open it from your home screen or desktop.', 'ok'); if (location.hash === '#install') render(); });
 
-const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+const isStandalone = () => !!window.offlineStudentStore || window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
 
 function installHelp() {
   const ua = navigator.userAgent;
@@ -882,7 +1062,23 @@ const ACTIONS = {
   'install-help': installHelpNav,
   'open-mobile-menu': (el) => { const menu = $('#mobile-menu'); if (menu && !menu.open) { menu.showModal(); el.setAttribute('aria-expanded', 'true'); } },
   'close-mobile-menu': closeMobileMenu,
-  logout: async () => { try { await api('/auth/logout', { method: 'POST', body: {} }); } catch {} S.me = null; S.csrf = null; history.replaceState(null, '', '/app'); render(); },
+  logout: async () => {
+    try { if (!S.offlineAuth) await api('/auth/logout', { method: 'POST', body: {} }); }
+    catch (error) { toast(`Sign-out could not reach the server: ${error.message}`, 'err'); }
+    if (window.offlineStudentStore) {
+      try { await window.offlineStudentStore.clear(); }
+      catch (error) { toast(`Offline access could not be cleared: ${error.message}`, 'err'); }
+    }
+    S.me = null; S.csrf = null; S.offlineAuth = false;
+    history.replaceState(null, '', '/app'); render();
+  },
+  'resolve-shelf': async (el) => {
+    try {
+      const shelf = await resolveOfflineShelfConflict(el.dataset.v === 'keep');
+      toast(shelf && shelf.conflict ? 'The online list changed again; please review the updated conflict.' : 'Reading list updated', shelf && shelf.conflict ? 'err' : 'ok');
+      VIEWS.account();
+    } catch (error) { toast(error.message, 'err'); }
+  },
   role: (el) => { authRole = el.dataset.role; const u = $('#u') && $('#u').value; renderPublic(); if (u) $('#u').value = u; },
   'passkey-login': passkeyLogin,
   'close-modal': closeModal,
@@ -935,7 +1131,22 @@ const ACTIONS = {
   page: (el) => { Q.page = Number(el.dataset.v); runSearch(); scrollTo({ top: 0, behavior: 'smooth' }); },
   reserve: async (el) => { try { await api('/me/holds', { method: 'POST', body: { biblioId: Number(el.dataset.id) } }); toast('Reserved. We will tell you at the desk when it is ready.', 'ok'); openBook(el.dataset.id); } catch (e) { toast(e.message, 'err'); } },
   'cancel-hold': async (el) => { try { await api('/me/holds/' + el.dataset.id, { method: 'DELETE' }); toast('Reservation cancelled', 'ok'); if (el.dataset.bib) openBook(el.dataset.bib); else VIEWS.account(); } catch (e) { toast(e.message, 'err'); } },
-  shelf: async (el) => { try { const r = await api('/me/shelf/' + el.dataset.id, { method: 'POST', body: {} }); toast(r.saved ? 'Saved to your list' : 'Removed from your list', 'ok'); openBook(el.dataset.id); } catch (e) { toast(e.message, 'err'); } },
+  shelf: async (el) => {
+    try {
+      const id = Number(el.dataset.id);
+      if (S.offlineAuth || el.dataset.offline === 'true') {
+        const shelf = await getOfflineShelf();
+        const saved = shelf.ids.includes(id);
+        await setOfflineShelfBook(id, !saved);
+        toast(!saved ? 'Saved on this device' : 'Removed from this device', 'ok');
+      } else {
+        const result = await api('/me/shelf/' + id, { method: 'POST', body: {} });
+        await syncOfflineShelf();
+        toast(result.saved ? 'Saved to your list' : 'Removed from your list', 'ok');
+      }
+      openBook(id);
+    } catch (e) { toast(e.message, 'err'); }
+  },
   'acct-tab': (el) => acctTab(el.dataset.v),
   renew: async (el) => { try { const r = await api('/me/renew/' + el.dataset.id, { method: 'POST', body: {} }); toast(`Renewed. Now due ${fmtDate(r.dueAt)}`, 'ok'); VIEWS.account(); } catch (e) { toast(e.message, 'err'); } },
   'staff-renew': async (el) => { try { const r = await api('/staff/renew/' + el.dataset.id, { method: 'POST', body: {} }); toast(`Renewed until ${fmtDate(r.dueAt)}`, 'ok'); render(); } catch (e) { toast(e.message, 'err'); } },
@@ -992,7 +1203,20 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault(); const f = e.target, btn = $('button[type=submit]', f), id = f.id;
   try {
     if (id === 'login') return passwordLogin(f);
-    if (id === 'force') { setBusy(btn, true); try { await api('/auth/password', { method: 'POST', body: { current: f.current.value, next: f.next.value } }); S.me.mustChangePassword = false; toast('Password updated', 'ok'); render(); } catch (err) { authError(err.message); setBusy(btn, false); } return; }
+    if (id === 'force') {
+      setBusy(btn, true);
+      try {
+        await api('/auth/password', { method: 'POST', body: { current: f.current.value, next: f.next.value } });
+        S.me.mustChangePassword = false;
+        if (window.offlineStudentStore && S.me.role === 'student') {
+          try { await window.offlineStudentStore.write({ user: S.me, settings: S.cfg }); }
+          catch (error) { toast(`Offline sign-in could not be saved: ${error.message}`, 'err'); }
+        }
+        toast('Password updated', 'ok');
+        render();
+      } catch (err) { authError(err.message); setBusy(btn, false); }
+      return;
+    }
     if (id === 'searchform') { Q.q = $('#q').value.trim(); Q.field = $('#field').value; Q.page = 1; return runSearch(); }
     if (id === 'inventorysearch') { S.tmp.inventoryQ = new FormData(f).get('q').trim(); S.tmp.inventoryPage = 1; return loadInventory(); }
     if (id === 'patronsearch') { S.tmp.pq = $('#pq').value.trim(); return loadPatrons(); }
@@ -1063,6 +1287,8 @@ VIEWS.search = () => {
     return window.ReactPortal.catalogue($('#view'), {
       staff: !!(S.me && S.me.role !== 'student'),
       student: !!(S.me && S.me.role === 'student'),
+      offlineAuth: S.offlineAuth,
+      userId: S.me && S.me.id,
       libraryName: S.cfg.libraryName || 'Library',
     });
   }
@@ -1075,14 +1301,99 @@ VIEWS.desk = () => { baseDesk(); if (S.tmp.prefillCard) { $('#card').value = S.t
 
 addEventListener('hashchange', () => { closeModal(); closeMobileMenu(); render(); scrollTo(0, 0); });
 
+addEventListener('online', async () => {
+  if (!S.offlineAuth) {
+    if (S.me && S.me.role === 'student') {
+      try {
+        const shelf = await syncOfflineShelf();
+        if (shelf && shelf.conflict) toast('Review the reading-list conflict in My library.', 'err');
+      } catch (error) {
+        toast(`Reading list sync failed: ${error.message}`, 'err');
+      }
+    }
+    return;
+  }
+  try {
+    const session = await api('/auth/me');
+    if (!session.user || session.user.id !== S.me.id) {
+      S.me = null;
+      S.csrf = null;
+      S.offlineAuth = false;
+      render();
+      toast('Sign in online to sync your reading list.', 'err');
+      return;
+    }
+    S.me = session.user;
+    S.csrf = session.csrf;
+    S.cfg = { ...S.cfg, ...session.settings };
+    S.offlineAuth = false;
+    await window.offlineStudentStore.write({ user: S.me, settings: session.settings });
+    render();
+    await syncOfflineShelf();
+  } catch (error) {
+    toast(`Could not restore the online session: ${error.message}`, 'err');
+  }
+});
+addEventListener('offline', async () => {
+  if (!window.offlineStudentStore || !S.me || S.me.role !== 'student' || S.offlineAuth) return;
+  try {
+    const cached = await window.offlineStudentStore.read();
+    if (cached && cached.user.id === S.me.id) {
+      S.me = cached.user;
+      S.cfg = { ...S.cfg, ...cached.settings };
+      S.csrf = null;
+      S.offlineAuth = true;
+      render();
+    }
+  } catch (error) {
+    toast(`Could not restore offline student access: ${error.message}`, 'err');
+  }
+});
+
 /* ============ boot ============ */
 (async () => {
   try {
     const j = await api('/auth/me');
-    if (j.user) { S.me = j.user; S.csrf = j.csrf; S.cfg = { ...S.cfg, ...j.settings }; if (!location.hash) history.replaceState(null, '', '#' + home()); }
+    if (j.user) {
+      S.me = j.user; S.csrf = j.csrf; S.cfg = { ...S.cfg, ...j.settings };
+      if (window.offlineStudentStore) {
+        try {
+          if (j.user.role === 'student' && !j.user.mustChangePassword) await window.offlineStudentStore.write({ user: j.user, settings: j.settings });
+          else await window.offlineStudentStore.clear();
+        } catch (error) {
+          S.tmp.offlineError = `Offline sign-in could not be saved: ${error.message}`;
+        }
+      }
+      if (!location.hash) history.replaceState(null, '', '#' + home());
+      if (j.user.role === 'student') {
+        try {
+          const shelf = await syncOfflineShelf();
+          if (shelf && shelf.conflict) S.tmp.offlineError = 'Review the reading-list conflict in My library.';
+        } catch (error) {
+          S.tmp.offlineError = `Reading list sync failed: ${error.message}`;
+        }
+      }
+    }
     else { S.cfg = { ...S.cfg, ...j.settings }; }
-  } catch (e) { if (!location.hash) history.replaceState(null, '', '#search'); }
+  } catch (e) {
+    if (window.offlineStudentStore && (navigator.onLine === false || e instanceof TypeError)) {
+      try {
+        const cached = await window.offlineStudentStore.read();
+        if (cached && cached.user) {
+          S.me = cached.user;
+          S.cfg = { ...S.cfg, ...cached.settings };
+          S.offlineAuth = true;
+          if (!location.hash) history.replaceState(null, '', '#search');
+        }
+      } catch (cacheError) {
+        console.error('Could not read cached offline student access:', cacheError);
+        S.tmp.offlineError = `Saved offline sign-in could not be read: ${cacheError.message}`;
+      }
+    }
+    if (!S.me && !location.hash) history.replaceState(null, '', '#search');
+  }
   render();
+  if (S.tmp.offlineError) toast(S.tmp.offlineError, 'err');
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => navigator.serviceWorker.register('/service-worker.js').catch(() => {}));
   }

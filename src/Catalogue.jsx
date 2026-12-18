@@ -204,6 +204,8 @@ function CopyDetails({ book, staff, onRefresh }) {
 
 function BookDetails({ book, staff, student, offline, onClose, onRefresh }) {
   const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(!!book.saved);
+  useEffect(() => setSaved(!!book.saved), [book.id, book.saved]);
   async function hold() {
     setBusy(true);
     try {
@@ -231,8 +233,19 @@ function BookDetails({ book, staff, student, offline, onClose, onRefresh }) {
   async function toggleSaved() {
     setBusy(true);
     try {
+      if (offline) {
+        const shelf = await window.ReactPortal.getOfflineShelf();
+        const next = !shelf.ids.includes(Number(book.id));
+        await window.ReactPortal.setOfflineShelfBook(Number(book.id), next);
+        setSaved(next);
+        toast(next ? 'Saved on this device' : 'Removed from this device', 'ok');
+        return;
+      }
       const result = await api(`/me/shelf/${book.id}`, { method: 'POST', body: {} });
+      setSaved(result.saved);
+      const shelf = await window.ReactPortal.syncOfflineShelf();
       toast(result.saved ? 'Saved to your list' : 'Removed from your list', 'ok');
+      if (shelf && shelf.conflict) toast('Review the reading-list conflict in My library.', 'err');
       await onRefresh();
     } catch (error) {
       toast(error.message, 'err');
@@ -265,7 +278,7 @@ function BookDetails({ book, staff, student, offline, onClose, onRefresh }) {
             ? <><button className="btn soft" disabled={busy} onClick={cancelHold}>{book.myHold.status === 'waiting' ? 'Cancel pickup' : 'Cancel reservation'}</button>
               {book.myHold.status === 'waiting' ? <span className="pill ok">Ready at the desk until {new Date(book.myHold.expiresAt).toLocaleDateString()}</span> : <span className="pill">In the queue</span>}</>
             : <button className="btn" disabled={busy} onClick={hold}>{book.available > 0 ? 'Reserve for pickup' : 'Join the queue'}</button>)}
-          {student && !offline && <button className="btn ghost" disabled={busy} onClick={toggleSaved}>{book.saved ? '★ In my list' : '☆ Save to my list'}</button>}
+          {student && <button className="btn ghost" disabled={busy} onClick={toggleSaved}>{saved ? '★ In my list' : '☆ Save to my list'}</button>}
           {!staff && !student && !offline && <a className="btn" href="/app">Sign in to reserve</a>}
         </div>
       </div>
@@ -273,7 +286,7 @@ function BookDetails({ book, staff, student, offline, onClose, onRefresh }) {
   );
 }
 
-export default function Catalogue({ staff = false, student = false, libraryName = 'Library' }) {
+export default function Catalogue({ staff = false, student = false, offlineAuth = false, userId, libraryName = 'Library' }) {
   const [query, setQuery] = useState({ q: '', field: 'all', subject: '', language: '', available: false, page: 1 });
   const [input, setInput] = useState('');
   const [fieldInput, setFieldInput] = useState('all');
@@ -322,6 +335,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
       });
       const showNew = !query.q && !query.subject && !query.language && !query.available;
       try {
+        if (offlineAuth) throw new TypeError('Offline student access');
         const [result, arrivals] = await Promise.all([
           api('/opac/search?' + params),
           showNew && query.page === 1 ? api('/opac/new') : null,
@@ -330,6 +344,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
         setData(result);
         setFresh(arrivals);
         setOffline(false);
+        if (offlineAuth) return;
         window.ReactPortal.syncOfflineCatalogue().then((meta) => {
           if (active) setCatalogueStatus(`Offline search is ready · Last synced ${meta.syncedAt ? new Date(meta.syncedAt).toLocaleString() : 'just now'}`);
           return window.ReactPortal.getOfflineCatalogue();
@@ -364,7 +379,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
     }
     load();
     return () => { active = false; };
-  }, [query, requestNumber]);
+  }, [query, requestNumber, offlineAuth]);
 
   async function changeBrowseTab(tab) {
     setBrowseTab(tab);
@@ -372,7 +387,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
     if (tab === 'books') return;
     setBrowseLoading(true);
     try {
-      if (navigator.onLine) await window.ReactPortal.syncOfflineCatalogue(true);
+      if (navigator.onLine && !offlineAuth) await window.ReactPortal.syncOfflineCatalogue(true);
       const cached = await window.ReactPortal.getOfflineCatalogue();
       if (!cached.books.length) throw new Error('No catalogue records are available yet. Connect to the library once to load the catalogue.');
       setAllBooks(cached.books);
@@ -386,9 +401,13 @@ export default function Catalogue({ staff = false, student = false, libraryName 
   async function openBook(bookRef) {
     try {
       let book;
-      let isOffline = offline;
+      let isOffline = offline || offlineAuth;
       if (isOffline) {
         book = { ...bookRef, items: bookRef.items || [], searchAliases: bookRef.searchAliases || [], holds: 0 };
+        if (student) {
+          const shelf = await window.ReactPortal.getOfflineShelf(userId);
+          book.saved = shelf.ids.includes(Number(book.id));
+        }
         setSelectedBook({ ...book, offline: true });
         return;
       }
@@ -403,6 +422,10 @@ export default function Catalogue({ staff = false, student = false, libraryName 
         isOffline = true;
         book = { ...book, items: book.items || [], searchAliases: book.searchAliases || [], holds: 0 };
       }
+      if (student) {
+        const shelf = await window.ReactPortal.getOfflineShelf(userId);
+        book.saved = shelf.ids.includes(Number(book.id));
+      }
       setSelectedBook({ ...book, offline: isOffline });
     } catch (detailError) {
       toast(detailError.message, 'err');
@@ -413,6 +436,10 @@ export default function Catalogue({ staff = false, student = false, libraryName 
     if (!selectedBook) return;
     try {
       const book = await api('/opac/biblio/' + selectedBook.id);
+      if (student) {
+        const shelf = await window.ReactPortal.getOfflineShelf(userId);
+        book.saved = shelf.ids.includes(Number(book.id));
+      }
       setSelectedBook({ ...book, offline: false });
     } catch (detailError) {
       toast(detailError.message, 'err');
@@ -452,7 +479,7 @@ export default function Catalogue({ staff = false, student = false, libraryName 
     <>
       <div className="page-head">
         <div><h1>Catalogue</h1><p>Search {libraryName} by title, author, subject, ISBN or call number.</p></div>
-        {staff && <button className="btn" data-act="new-title">+ Add a book</button>}
+        {staff && !offlineAuth && <button className="btn" data-act="new-title">+ Add a book</button>}
       </div>
       <form className="searchbar catalogue-searchbar" role="search" onSubmit={(event) => { event.preventDefault(); updateQuery({ q: input.trim(), field: fieldInput }); }}>
         <input type="search" placeholder="Search in any script or transliteration" value={input} onChange={(event) => setInput(event.target.value)} aria-label="Search the catalogue" autoComplete="off" />

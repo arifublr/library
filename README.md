@@ -21,6 +21,27 @@ Without the seed, the first start creates an `admin` account and prints a one-ti
 
 Demo sign-ins after seeding: `admin`, `librarian`, `student` (admission number S20260001), all with `Library@2026`.
 
+## Student desktop app and offline access
+
+On Windows, build the double-click installer from the project folder:
+
+```powershell
+npm ci
+npm run desktop:dist
+```
+
+This build step needs Node.js on the build computer. It creates `release/Library-OPAC-Setup-1.0.0.exe`. Copy that installer to the OPAC computer, double-click it, and follow the setup prompts. Students then launch **Library OPAC** from its desktop shortcut or Start menu; they do not need Node.js, Git, or a terminal.
+
+The packaged app opens `https://udmlibrary.onrender.com`, the production origin configured below. If the production address changes, update `defaultUrl` in `desktop/main.cjs` and rebuild. The installer does not include `.env` or database credentials. It is not code-signed, so Windows may show a SmartScreen warning; for broad institutional deployment, sign the installer with your organization's code-signing certificate.
+
+On the OPAC computer, connect to the internet for the first launch, open the catalogue, and wait for its offline sync to finish. Only then will offline catalogue search work.
+
+For local development only, set `DIALIBRARY_URL` to an HTTPS website before running `npm run desktop`. The development launcher defaults to `http://localhost:3000`, which requires the server to be running separately. The desktop app has its own cache, separate from a browser or installed PWA.
+
+Students must sign in online once and open the catalogue to cache it. On a later network outage, the app can restore that previously signed-in student and provide offline catalogue search and a locally saved reading list. Offline reading-list edits sync after the student reconnects and has a valid online session. If offline removals or ordering conflict with a changed online list, the app pauses the sync and asks the student to keep the device's choices or use the online list. Catalogue availability may be stale while offline.
+
+Offline access is limited to the catalogue and saved list; loans, fines, holds, renewals, password changes, and staff/admin actions still require the online service. The student identity is stored using Electron's OS-backed secure storage; catalogue and reading-list data use the desktop app's private browser storage. No password or server session token is cached. Signing out clears offline sign-in; protect the operating-system account on a shared workstation.
+
 ## Two databases
 
 * **SQL (SQLite built into Node, `data/catalogue.sqlite`)**: titles, copies, loans, with full-text search. Counts always add up because loans and item status change in one transaction.
@@ -42,8 +63,8 @@ Passkeys need HTTPS (localhost is exempt). Set these environment variables:
 
 ```bash
 NODE_ENV=production
-ORIGIN=https://library.example.edu     # exact public address
-RP_ID=library.example.edu              # hostname only
+ORIGIN=https://udmlibrary.onrender.com    # exact public address
+RP_ID=udmlibrary.onrender.com             # hostname only
 TRUST_PROXY=1                          # when behind nginx, Caddy or a load balancer
 PORT=3000
 DATA_DIR=/var/lib/library              # persistent folder, back it up

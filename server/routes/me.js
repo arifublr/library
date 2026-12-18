@@ -6,6 +6,7 @@ const circ = require('../circ');
 const settings = require('../settings');
 const A = require('../auth');
 const { wrap, int, HttpError } = require('../util');
+const { mergeShelf } = require('../shelf-sync');
 
 const r = express.Router();
 r.use(A.requireRole('student'));
@@ -67,11 +68,62 @@ r.post('/renew/:loanId', wrap(async (req, res) => {
 
 r.get('/shelf', wrap(async (req, res) => {
   const s = await nosql.shelves.findOneAsync({ _id: req.user._id });
-  const ids = s ? s.biblioIds : [];
-  if (!ids.length) return res.json({ results: [] });
+  const ids = s && Array.isArray(s.biblioIds) ? s.biblioIds : [];
+  if (!ids.length) return res.json({ ids, results: [] });
   const rows = await sql.prepare(`SELECT * FROM biblio WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
   const av = await circ.availabilityMap(ids);
-  res.json({ results: rows.map((b) => ({ id: b.id, title: b.title, author: b.author, year: b.year, available: (av[b.id] || {}).available || 0, copies: (av[b.id] || {}).copies || 0 })) });
+  res.json({ ids, results: rows.map((b) => ({ id: b.id, title: b.title, author: b.author, year: b.year, available: (av[b.id] || {}).available || 0, copies: (av[b.id] || {}).copies || 0 })) });
+}));
+
+r.post('/shelf/sync', wrap(async (req, res) => {
+  const parseIds = (value, name) => {
+    if (!Array.isArray(value) || value.length > 100
+      || value.some((id) => !Number.isSafeInteger(id) || id < 1)
+      || new Set(value).size !== value.length) {
+      throw new HttpError(400, `${name} must contain up to 100 unique book IDs`);
+    }
+    return value;
+  };
+  const baseIds = parseIds(req.body.baseIds, 'Base list');
+  const desiredIds = parseIds(req.body.desiredIds, 'Updated list');
+  if (desiredIds.length) {
+    const books = await sql.prepare(`SELECT id FROM biblio WHERE id IN (${desiredIds.map(() => '?').join(',')})`).all(...desiredIds);
+    if (books.length !== desiredIds.length) throw new HttpError(409, 'A saved book is no longer in the catalogue. Review your reading list.');
+  }
+  const currentShelf = await nosql.shelves.findOneAsync({ _id: req.user._id });
+  const currentIds = currentShelf && Array.isArray(currentShelf.biblioIds) ? currentShelf.biblioIds : [];
+  const { conflicts, changedLocally, mergedIds } = mergeShelf(baseIds, desiredIds, currentIds);
+
+  if (conflicts.length) {
+    res.status(409).json({
+      error: 'The online reading list changed while this device had offline edits. Review the conflict before syncing.',
+      ids: currentIds,
+      conflicts,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  if (!currentShelf) {
+    if (mergedIds.length) await nosql.shelves.insertAsync({ _id: req.user._id, biblioIds: mergedIds, updatedAt: now });
+  } else if (mergedIds.join(',') !== currentIds.join(',')) {
+    const updated = await nosql.shelves.updateAsync(
+      { _id: req.user._id, biblioIds: currentIds },
+      { $set: { biblioIds: mergedIds, updatedAt: now } },
+    );
+    if (!updated) {
+      const latest = await nosql.shelves.findOneAsync({ _id: req.user._id });
+      res.status(409).json({
+        error: 'The online reading list changed during sync. Review the conflict before syncing.',
+        ids: latest ? latest.biblioIds : [],
+        conflicts: changedLocally,
+      });
+      return;
+    }
+  }
+
+  await A.audit(req, 'shelf.sync', { changed: changedLocally.length });
+  res.json({ ids: mergedIds });
 }));
 
 r.post('/shelf/:biblioId', wrap(async (req, res) => {
@@ -79,6 +131,7 @@ r.post('/shelf/:biblioId', wrap(async (req, res) => {
   const s = (await nosql.shelves.findOneAsync({ _id: req.user._id })) || { _id: req.user._id, biblioIds: [] };
   const has = s.biblioIds.includes(id);
   s.biblioIds = has ? s.biblioIds.filter((x) => x !== id) : [...s.biblioIds, id].slice(-100);
+  s.updatedAt = new Date().toISOString();
   await nosql.shelves.updateAsync({ _id: s._id }, s, { upsert: true });
   res.json({ saved: !has });
 }));
