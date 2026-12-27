@@ -76,6 +76,8 @@ r.post('/import/catalog', wrap(async (req, res) => {
   if (!rows.length) throw bad('The file has no rows');
   if (rows.length > 20000) throw bad('Please upload up to 20,000 rows at a time');
   if (!('title' in rows[0])) throw bad('The file needs a "title" column');
+  const section = clean(req.body.section, 20).toLowerCase();
+  const sectionLanguages = { english: 'English', urdu: 'Urdu', arabic: 'Arabic', malayalam: 'Malayalam' };
   const out = { titlesCreated: 0, titlesUpdated: 0, itemsCreated: 0, itemsUpdated: 0, skipped: 0, errors: [] };
   const find = sql.prepare(`SELECT id FROM biblio WHERE (isbn <> '' AND isbn = ?) OR (lower(title)=lower(?) AND lower(author)=lower(?)) LIMIT 1`);
   const ins = sql.prepare(`INSERT INTO biblio (title,author,isbn,publisher,year,language,classification,subjects,search_aliases,call_number,description) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
@@ -101,7 +103,14 @@ r.post('/import/catalog', wrap(async (req, res) => {
       const classification = clean(x.classification, 100);
       const incomingAliases = aliases(clean(x.search_aliases, 1000));
       const categories = clean(x.categories || x.category || x.subjects, 200);
-      const subjects = aliases(categories).join('|');
+      const categoryNames = aliases(categories);
+      if (section === 'general') {
+        if (!categoryNames.includes('General')) categoryNames.push('General');
+      } else if (sectionLanguages[section]) {
+        if (!categoryNames.includes(sectionLanguages[section])) categoryNames.push(sectionLanguages[section]);
+      }
+      const subjects = categoryNames.join('|');
+      const language = sectionLanguages[section] || clean(x.language, 40) || 'English';
       const yearText = clean(x.year, 10);
       const year = yearText ? parseInt(yearText, 10) : null;
       if (yearText && (!/^\d{4}$/.test(yearText) || year < 1000 || year > 2100)) throw new Error('year must be between 1000 and 2100');
@@ -114,14 +123,14 @@ r.post('/import/catalog', wrap(async (req, res) => {
         }
       }
       if (!id) {
-        const insRes = await ins.run(title, author, isbn, clean(x.publisher, 100), year, clean(x.language, 40) || 'English',
+        const insRes = await ins.run(title, author, isbn, clean(x.publisher, 100), year, language,
           classification, subjects, incomingAliases.join('|'),
           clean(x.call_number, 40), clean(x.description, 1500));
         id = insRes.lastInsertRowid;
         out.titlesCreated++;
       } else {
         const existing = await sql.prepare('SELECT * FROM biblio WHERE id=?').get(id);
-        const updates = { title, author, isbn, publisher: clean(x.publisher, 100), language: clean(x.language, 40),
+        const updates = { title, author, isbn, publisher: clean(x.publisher, 100), language,
           classification, subjects, search_aliases: incomingAliases.join('|'), call_number: clean(x.call_number, 40),
           description: clean(x.description, 1500) };
         if (yearText) updates.year = year;

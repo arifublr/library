@@ -856,7 +856,7 @@ VIEWS.settings = async () => {
         <section class="settings-panel" data-settings-section="uploads">
           <div class="card"><h2>Upload data</h2><p class="muted" style="margin-bottom:1rem">Re-importing updates matching titles and copies without duplicating them. Copies omitted from an upload are preserved, and loan/history records are retained.</p>
             <div class="grid cols-2">
-              <div class="dropzone" data-drop="catalog"><b>Books and copies</b><p class="hint" style="margin:.4rem 0 1rem">CSV columns: title, author, book_number, shelf_number, language, classification, call_number, barcode, categories. Use one row per physical copy; categories are separated with |. The catalogue CSV export includes all books and their categories.</p><button type="button" class="btn soft small" data-act="new-title">${ico('plus')} Add a book manually</button> <input type="file" id="f-catalog" accept=".csv,text/csv" class="sr-only"><label for="f-catalog" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog">Download template</button></div>
+              ${[['general', 'General'], ['english', 'English only'], ['urdu', 'Urdu'], ['arabic', 'Arabic'], ['malayalam', 'Malayalam']].map(([key, label]) => h`<div class="dropzone" data-drop="catalog-${key}" data-section="${label}"><b>${label} books</b><p class="hint" style="margin:.4rem 0 1rem">Upload the CSV for the ${label} section. CSV columns: title, author, book_number, shelf_number, language, classification, call_number, barcode, categories. Use one row per physical copy.</p><input type="file" id="f-catalog-${key}" accept=".csv,text/csv" class="sr-only"><label for="f-catalog-${key}" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="catalog-${key}">Download template</button></div>`)}
               <div class="dropzone" data-drop="patrons"><b>Students</b><p class="hint" style="margin:.4rem 0 1rem">Columns: name, admission_number, username, batch</p><input type="file" id="f-patrons" accept=".csv,text/csv" class="sr-only"><label for="f-patrons" class="btn soft small" style="cursor:pointer">${ico('plus')} Choose CSV</label> <button type="button" class="btn ghost small" data-act="template" data-v="patrons">Download template</button></div>
             </div><div id="importresult" style="margin-top:1rem"></div></div>
         </section>
@@ -881,6 +881,11 @@ function updateFinePreview() {
 }
 const TEMPLATES = {
   catalog: 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"Example Book","A. Writer",BK-001,"823 WRI",English,"1 - General knowledge","823 WRI",B000001,"Science|Biology"\r\n',
+  'catalog-general': 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"General Book","A. Writer",BK-001,"823 WRI",English,"1 - General knowledge","823 WRI",B000001,"General"\r\n',
+  'catalog-english': 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"English Book","A. Writer",BK-001,"823 WRI",English,"1 - General knowledge","823 WRI",B000001,"English"\r\n',
+  'catalog-urdu': 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"Urdu Book","A. Writer",BK-001,"823 WRI",Urdu,"1 - General knowledge","823 WRI",B000001,"Urdu"\r\n',
+  'catalog-arabic': 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"Arabic Book","A. Writer",BK-001,"823 WRI",Arabic,"1 - General knowledge","823 WRI",B000001,"Arabic"\r\n',
+  'catalog-malayalam': 'title,author,book_number,shelf_number,language,classification,call_number,barcode,categories\r\n"Malayalam Book","A. Writer",BK-001,"823 WRI",Malayalam,"1 - General knowledge","823 WRI",B000001,"Malayalam"\r\n',
   patrons: 'name,admission_number,username,batch\r\n"Example Student",S20260101,example.student,"Year 1"\r\n',
 };
 async function runImport(kind, file) {
@@ -890,7 +895,10 @@ async function runImport(kind, file) {
   out.innerHTML = '<p class="muted">Uploading…</p>';
   try {
     const csv = await file.text();
-    const r = await api('/admin/import/' + kind, { method: 'POST', body: { csv } });
+    const sectionMatch = /^catalog-(general|english|urdu|arabic|malayalam)$/.exec(kind);
+    const section = sectionMatch ? sectionMatch[1] : '';
+    const importKind = section ? 'catalog' : kind;
+    const r = await api('/admin/import/' + importKind, { method: 'POST', body: { csv, section } });
     S.tmp.creds = r.credentials || null;
     out.innerHTML = h`<div class="desk-result"><b>${kind === 'catalog'
       ? `${r.titlesCreated} titles added, ${r.titlesUpdated} titles updated, ${r.itemsCreated} copies added, ${r.itemsUpdated} copies updated`
@@ -1246,7 +1254,7 @@ document.addEventListener('change', async (e) => {
       await loadInventory();
     } catch (err) { toast(err.message, 'err'); await loadInventory(); }
   }
-  if (t.id === 'f-catalog') runImport('catalog', t.files[0]);
+  if (t.id.startsWith('f-catalog-')) runImport(t.id.slice(2).replace(/-/g, '-'), t.files[0]);
   if (t.id === 'f-patrons') runImport('patrons', t.files[0]);
 });
 document.addEventListener('input', (e) => { if (e.target.closest('#settingsform') || e.target.id === 'previewdays') updateFinePreview(); });
